@@ -1,6 +1,9 @@
+import '../../../core/components/app_notification.dart';
 import 'dart:convert';
+import 'dart:async';
+import '../data/mobile_data.dart';
+import '../models/event_model.dart';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:audioplayers/audioplayers.dart'; // Added audio capability
@@ -19,7 +22,9 @@ const Color kAccentBlue = Color(0xFF2979FF);
 const Color kSuccessGreen = Color(0xFF00E676);
 
 class ScanView extends StatefulWidget {
-  const ScanView({super.key});
+  final VoidCallback? onHome;
+  final EventModel? activeEvent;
+  const ScanView({super.key, this.onHome, this.activeEvent});
 
   @override
   State<ScanView> createState() => _ScanViewState();
@@ -39,6 +44,8 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
   // Active runtime dataset properties
   List<dynamic> _fetchedEvents = [];
   int? _selectedEventId;
+  String? _selectedEventCode;
+  String? _lastScannedCode;
   String _selectedEventName = "Verification System";
 
   bool _isActionProcessing = false;
@@ -50,7 +57,7 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
 
   // FIXED: Modified detection speed to continuously listen but handle lifecycle manually
   final MobileScannerController _scannerController = MobileScannerController(
-    detectionSpeed: DetectionSpeed.noDuplicates,
+    detectionSpeed: DetectionSpeed.normal,
     facing: CameraFacing.back,
     autoStart: false, // Explicit control
   );
@@ -62,25 +69,28 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
     _tabController = TabController(length: 2, vsync: this);
     _tabController.addListener(_handleTabChange);
 
-    // PERSISTENCE FIX: Restore configuration parameters from memory if state engine presents an active event
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _checkAndRestoreActiveEvent();
+  }
+
+  void _selectScannerEvent(int id, String code, String name) {
+    if (!mounted || id <= 0 || code.isEmpty || _isActionProcessing) return;
+    setState(() {
+      _selectedEventId = id;
+      _selectedEventCode = code;
+      _selectedEventName = name;
+      _lastScannedCode = null;
+      _searchResults = [];
+      _hasSearched = false;
+      _currentStep = 3;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (mounted && _currentStep == 3 && _tabController.index == 0) {
+        try { await _scannerController.start(); } catch (_) {}
+      }
     });
   }
 
-  void _checkAndRestoreActiveEvent() {
-    if (_selectedEventId != null) {
-      setState(() {
-        _currentStep = 3;
-      });
-      if (_tabController.index == 0) {
-        _scannerController.start();
-      }
-    }
-  }
-
   void _handleTabChange() {
-    if (!mounted) return;
+    if (!mounted || _isScanProcessingGate) return;
     if (_tabController.index == 1) {
       _scannerController.stop();
     } else if (_currentStep == 3 && _tabController.index == 0) {
@@ -95,7 +105,7 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
       await _audioPlayer.play(AssetSource('notification.mp3'));
     } catch (_) {
       // Fallback fallback mechanism if local assets aren't bundled yet
-      await _audioPlayer.play(UrlSource('https://assets.mixkit.co/active_storage/sfx/911/911-200.wav'));
+      // Admission is successful even when the optional sound is unavailable.
     }
   }
 
@@ -113,6 +123,7 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
   // --- REST CLIENT NETWORK REQUEST HANDLING WORKS ---
 
   Future<void> _lookupEventByCode() async {
+    if (_isActionProcessing) return;
     final String code = _eventCodeController.text.trim();
     if (code.isEmpty) {
       _showCustomBanner("Please enter a valid event code", isError: true);
@@ -124,7 +135,7 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
     try {
       final auth = context.read<AuthProvider>();
 
-      final response = await http.post(
+      final response = await MobileData.client.post(
         Uri.parse("${Api.baseUrl}/event-lookup"),
         headers: {
           "Authorization": "Bearer ${auth.token}",
@@ -132,8 +143,9 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
           "Content-Type": "application/json"
         },
         body: jsonEncode({"event_code": code}),
-      );
+      ).timeout(const Duration(seconds:15));
 
+      if (!mounted) return;
       if (response.statusCode == 200) {
         final Map<String, dynamic> resData = jsonDecode(response.body);
         if (resData['events'] != null && (resData['events'] as List).isNotEmpty) {
@@ -150,185 +162,198 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
     } catch (e) {
       _showCustomBanner("Connection error occurred during event discovery", isError: true);
     } finally {
-      setState(() => _isActionProcessing = false);
+      if (mounted) setState(() => _isActionProcessing = false);
+    }
+  }
+
+  int _count(dynamic value) => int.tryParse(value?.toString() ?? '') ?? -1;
+
+  Future<Map<String, dynamic>> _admissionRequest(
+    String endpoint, Map<String, dynamic> payload,
+  ) async {
+    final token = context.read<AuthProvider>().token;
+    final eventId = _selectedEventId;
+    final eventCode = _selectedEventCode;
+    if (token == null || token.isEmpty || eventId == null ||
+        eventCode == null || eventCode.isEmpty) {
+      throw StateError('Select an event and sign in again.');
+    }
+    final response = await MobileData.client.post(
+      Uri.parse("${Api.baseUrl}/$endpoint"),
+      headers: {
+        "Authorization": "Bearer $token",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+      },
+      body: jsonEncode({...payload, "event_id": eventId, "event_code": eventCode}),
+    ).timeout(const Duration(seconds: 25));
+    if (response.statusCode == 404) {
+      if (endpoint == 'card-search-participants') {
+        final data = jsonDecode(response.body);
+        if (data is Map && data['cards'] is List) {
+          return {'cards': data['cards']};
+        }
+      }
+      throw StateError('Check-in API unavailable. Update the server first.');
+    }
+    if (response.statusCode != 200) {
+      throw StateError('Request failed (HTTP ${response.statusCode}).');
+    }
+    if (!mounted || context.read<AuthProvider>().token != token) {
+      throw StateError('Session changed.');
+    }
+    final result = jsonDecode(response.body);
+    if (result is! Map<String, dynamic>) throw StateError('Invalid server response.');
+    return result;
+  }
+
+  Future<int?> _selectArrivals(Map<String, dynamic> result) {
+    final allowed = _count(result['allowed']);
+    final admitted = _count(result['admitted']);
+    final remaining = _count(result['remaining']);
+    if (result['capacity_valid'] != true || allowed < 1 || admitted < 0 ||
+        remaining < 1 || admitted + remaining != allowed) {
+      throw StateError('Invalid card capacity.');
+    }
+    int? selected = remaining;
+    return showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) => Padding(
+          padding: EdgeInsets.fromLTRB(24, 20, 24,
+            24 + MediaQuery.of(context).viewInsets.bottom),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text('How many guests arrived?',
+                  style: TextStyle(fontSize: 21, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                Text(result['card']?['guest']?['name']?.toString() ?? 'Guest'),
+                Text('#${result['card']?['card_no'] ?? ''}'),
+                const SizedBox(height: 16),
+                Text('Allowed: $allowed    Admitted: $admitted    Remaining: $remaining'),
+                const SizedBox(height: 16),
+                if (remaining <= 8)
+                  Wrap(spacing: 8, runSpacing: 8, children: [
+                    for (int n = 1; n <= remaining; n++)
+                      ChoiceChip(label: Text('$n'), selected: selected == n,
+                        onSelected: (_) => setSheetState(() => selected = n)),
+                  ])
+                else
+                  TextFormField(
+                    initialValue: '$remaining',
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(labelText: 'Arrivals (1–$remaining)'),
+                    onChanged: (value) => setSheetState(() => selected = int.tryParse(value)),
+                  ),
+                const SizedBox(height: 20),
+                FilledButton(
+                  onPressed: selected != null && selected! > 0 && selected! <= remaining
+                      ? () => Navigator.pop(sheetContext, selected) : null,
+                  child: Text('Admit ${selected ?? 0}'),
+                ),
+                TextButton(onPressed: () => Navigator.pop(sheetContext), child: const Text('Cancel')),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _processAdmission(String endpoint, Map<String, dynamic> payload) async {
+    if (_isScanProcessingGate || _isActionProcessing || _currentStep != 3) return;
+    setState(() => _isScanProcessingGate = true);
+    try {
+      try { await _scannerController.stop(); } catch (_) {}
+      if (!mounted) return;
+      var result = await _admissionRequest(endpoint, payload);
+      while (mounted && _count(result['statusCode']) == 403) {
+        final quantity = await _selectArrivals(result);
+        if (!mounted || quantity == null) return;
+        result = await _admissionRequest(endpoint, {
+          ...payload, 'quantity': quantity,
+          'expected_admitted': _count(result['admitted']),
+          'expected_allowed': _count(result['allowed']),
+        });
+      }
+      if (!mounted) return;
+      final status = _count(result['statusCode']);
+      final success = status == (endpoint == 'qr-detect-participants' ? 400 : 200);
+      final remaining = _count(result['remaining']);
+      if (success) unawaited(_playPremiumSuccessBeep());
+      if (!mounted) return;
+      await _showStatusCardResultModal(
+        title: success ? (remaining > 0 ? 'Partially admitted' : 'Check-in complete')
+            : status == 402 ? 'Card fully used' : 'Check-in not completed',
+        subtitle: result['message']?.toString() ?? 'Unknown status',
+        icon: success ? Icons.check_circle_rounded
+            : status == 402 ? Icons.warning_rounded : Icons.cancel_rounded,
+        accentColor: success ? Colors.green : status == 402 ? Colors.amber : kPrimaryRed,
+        cardData: result['card'],
+        admission: result,
+      );
+    } catch (_) {
+      if (mounted) {
+        _showCustomBanner(
+        'Check-in could not be confirmed. Refresh or rescan to check the recorded count before admitting again.',
+        isError: true);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isScanProcessingGate = false);
+        if (_tabController.index == 0 && _currentStep == 3) {
+          try { await _scannerController.start(); } catch (_) {}
+        } else if (_currentStep == 3 && _hasSearched) {
+          await _queryManualCardSearch();
+        }
+      }
     }
   }
 
   Future<void> _executeRemoteQrVerification(String scannedCode) async {
-    if (_isScanProcessingGate) return;
-
-    setState(() {
-      _isScanProcessingGate = true;
-    });
-
-    // Pause scanner engine processing immediately to prevent backing stacked requests
-    await _scannerController.stop();
-
-    _showLoadingOverlay("Validating Secure Token...");
-
-    try {
-      final auth = context.read<AuthProvider>();
-
-      final response = await http.post(
-        Uri.parse("${Api.baseUrl}/qr-detect"),
-        headers: {
-          "Authorization": "Bearer ${auth.token}",
-          "Accept": "application/json",
-          "Content-Type": "application/json"
-        },
-        body: jsonEncode({
-          "qr_code": scannedCode,
-          "event_id": _selectedEventId,
-        }),
-      );
-
-      if (mounted) Navigator.of(context).pop(); // Dismiss loading overlay safely
-
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> resData = jsonDecode(response.body);
-        final int statusCode = resData['statusCode'] ?? 401;
-        final String message = resData['message'] ?? "Unknown verification status";
-        final dynamic card = resData['card'];
-
-        // Trigger the high-fidelity tone explicitly for dynamic success confirmations
-        if (statusCode == 400 || statusCode == 200) {
-          _playPremiumSuccessBeep();
-        }
-
-        // Core fix: Await execution modal close frame before re-enabling capture logic
-        if (statusCode == 400) {
-          await _showStatusCardResultModal(
-            title: "Verification Successful",
-            subtitle: message,
-            icon: Icons.check_circle_rounded,
-            accentColor: kSuccessGreen,
-            cardData: card,
-          );
-        } else if (statusCode == 402) {
-          await _showStatusCardResultModal(
-            title: "Already Verified",
-            subtitle: "This card was processed previously.",
-            icon: Icons.warning_rounded,
-            accentColor: Colors.amber,
-            cardData: card,
-          );
-        } else {
-          await _showStatusCardResultModal(
-            title: "Access Denied",
-            subtitle: message,
-            icon: Icons.cancel_rounded,
-            accentColor: kPrimaryRed,
-            cardData: null,
-          );
-        }
-      } else {
-        _showCustomBanner("Server failure transmission code: ${response.statusCode}", isError: true);
-      }
-    } catch (e) {
-      if (mounted) Navigator.of(context).pop();
-      _showCustomBanner("Network execution thread dropped.", isError: true);
-    } finally {
-      // Clean restart sequencing sequence block
-      if (mounted) {
-        setState(() {
-          _isScanProcessingGate = false;
-        });
-        // Restart layer if operator is still on scanner tab module
-        if (_tabController.index == 0 && _currentStep == 3) {
-          _scannerController.start();
-        }
-      }
+    if (_isScanProcessingGate || _isActionProcessing || _currentStep != 3 ||
+        _tabController.index != 0 || scannedCode == _lastScannedCode) {
+      return;
     }
+    setState(() => _lastScannedCode = scannedCode);
+    await _processAdmission('qr-detect-participants', {'qr_code': scannedCode});
   }
 
   Future<void> _queryManualCardSearch() async {
-    final String term = _searchController.text.trim();
+    if (_isActionProcessing || _isScanProcessingGate || _currentStep != 3) return;
+    final term = _searchController.text.trim();
     if (term.isEmpty) {
-      _showCustomBanner("Enter card code or guest criteria", isError: true);
+      _showCustomBanner("Enter card code or guest name", isError: true);
       return;
     }
-
     setState(() {
       _isActionProcessing = true;
       _hasSearched = true;
+      _searchResults = [];
     });
-
     try {
-      final auth = context.read<AuthProvider>();
-
-      final response = await http.post(
-        Uri.parse("${Api.baseUrl}/card-search"),
-        headers: {
-          "Authorization": "Bearer ${auth.token}",
-          "Accept": "application/json",
-          "Content-Type": "application/json"
-        },
-        body: jsonEncode({
-          "search_term": term,
-          "event_id": _selectedEventId,
-        }),
-      );
-
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> resData = jsonDecode(response.body);
-        setState(() {
-          _searchResults = resData['cards'] ?? [];
-        });
-      } else {
-        setState(() => _searchResults = []);
-      }
-    } catch (e) {
-      _showCustomBanner("Search pipeline transmission execution interrupted", isError: true);
+      final result = await _admissionRequest('card-search-participants', {'search_term': term});
+      if (mounted) setState(() => _searchResults = result['cards'] as List? ?? []);
+    } catch (_) {
+      if (mounted) _showCustomBanner('Search unavailable. Check connection or server update.', isError: true);
     } finally {
-      setState(() => _isActionProcessing = false);
+      if (mounted) setState(() => _isActionProcessing = false);
     }
   }
 
-  Future<void> _verifyCardManually(int cardId) async {
-    _showLoadingOverlay("Processing verification parameters...");
-
-    try {
-      final auth = context.read<AuthProvider>();
-
-      final response = await http.post(
-        Uri.parse("${Api.baseUrl}/card-verify-manual"),
-        headers: {
-          "Authorization": "Bearer ${auth.token}",
-          "Accept": "application/json",
-          "Content-Type": "application/json"
-        },
-        body: jsonEncode({
-          "card_id": cardId,
-          "event_id": _selectedEventId,
-        }),
-      );
-
-      if (mounted) Navigator.of(context).pop(); // Dismiss loading
-
-      if (response.statusCode == 200) {
-        final Map<String, dynamic> resData = jsonDecode(response.body);
-        final int statusCode = resData['statusCode'] ?? 404;
-
-        if (statusCode == 200) {
-          _playPremiumSuccessBeep(); // Play sound for manual verification confirmations too
-          _showCustomBanner("Guest card successfully authorized!", isError: false);
-        } else {
-          _showCustomBanner(resData['message'] ?? "Authorization error", isError: true);
-        }
-        _queryManualCardSearch();
-      } else {
-        _showCustomBanner("Server manual override dropped verification.", isError: true);
-      }
-    } catch (e) {
-      if (mounted) Navigator.of(context).pop();
-      _showCustomBanner("Execution network channel failed.", isError: true);
-    }
-  }
+  Future<void> _verifyCardManually(int cardId) =>
+      _processAdmission('card-verify-participants', {'card_id': cardId});
 
   // --- UI COMPONENT GRAPHICS SPECIFICATIONS ---
 
   void _showCustomBanner(String text, {required bool isError}) {
-    ScaffoldMessenger.of(context).showSnackBar(
+    if (!mounted) return;
+    AppNotification.of(context).showSnackBar(
       SnackBar(
         content: Text(text, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: kTertiaryWhite)),
         backgroundColor: isError ? kPrimaryRed : Colors.green[700],
@@ -339,40 +364,20 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
     );
   }
 
-  void _showLoadingOverlay(String label) {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        backgroundColor: kSecondaryBlack,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        content: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const CircularProgressIndicator(color: kTertiaryWhite, strokeWidth: 2.5),
-              const SizedBox(height: 20),
-              Text(label, style: const TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w500)),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   Future<void> _showStatusCardResultModal({
     required String title,
     required String subtitle,
     required IconData icon,
     required Color accentColor,
     required dynamic cardData,
+    required Map<String, dynamic> admission,
   }) {
     return showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
-      builder: (context) => Container(
+      useSafeArea: true,
+      builder: (context) => SingleChildScrollView(child: Container(
         padding: const EdgeInsets.fromLTRB(24, 16, 24, 32),
         decoration: const BoxDecoration(
           color: kTertiaryWhite,
@@ -389,6 +394,14 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
             const SizedBox(height: 4),
             Text(subtitle, style: const TextStyle(fontSize: 13, color: kTextLight, fontWeight: FontWeight.w500), textAlign: TextAlign.center),
 
+            if (_count(admission['allowed']) > 0) ...[
+              const SizedBox(height: 16),
+              Text('Admitted: ${admission['admitted']} / ${admission['allowed']}',
+                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              Text('Remaining: ${admission['remaining']}'),
+              if (_count(admission['quantity']) > 0)
+                Text('Just admitted: ${admission['quantity']}'),
+            ],
             if (cardData != null) ...[
               const SizedBox(height: 24),
               Container(
@@ -444,7 +457,7 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
             )
           ],
         ),
-      ),
+      )),
     );
   }
 
@@ -453,7 +466,9 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
         Text(label, style: const TextStyle(fontSize: 12, color: kTextLight, fontWeight: FontWeight.w500)),
-        Text(value, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: kSecondaryBlack)),
+        const SizedBox(width: 12),
+        Flexible(child: Text(value, textAlign: TextAlign.end,
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: kSecondaryBlack))),
       ],
     );
   }
@@ -481,10 +496,28 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
     );
   }
 
+  Future<void> _goHome() async {
+    if (_isActionProcessing || _isScanProcessingGate) return;
+    setState(() => _isScanProcessingGate = true);
+    try { await _scannerController.stop(); } catch (_) {}
+    if (!mounted) return;
+    if (widget.onHome != null) {
+      widget.onHome!();
+    } else {
+      final popped = await Navigator.of(context).maybePop();
+      if (!popped && mounted) {
+        setState(() => _isScanProcessingGate = false);
+        if (_currentStep == 3 && _tabController.index == 0) {
+          try { await _scannerController.start(); } catch (_) {}
+        }
+      }
+    }
+  }
+
   Widget _buildPremiumHeader() {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(24, 56, 24, 20),
+      padding: EdgeInsets.fromLTRB(18, widget.onHome == null ? MediaQuery.of(context).padding.top + 14 : 14, 18, 18),
       decoration: const BoxDecoration(
         color: kSecondaryBlack,
         borderRadius: BorderRadius.vertical(bottom: Radius.circular(32)),
@@ -495,6 +528,21 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
+              IconButton(
+                tooltip: 'Home',
+                onPressed: _isScanProcessingGate || _isActionProcessing ? null : _goHome,
+                icon: const Icon(Icons.home_outlined, size: 20),
+                style: IconButton.styleFrom(
+                  foregroundColor: Colors.white,
+                  disabledForegroundColor: Colors.white30,
+                  backgroundColor: Colors.white.withOpacity(0.08),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    side: const BorderSide(color: Colors.white12),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -515,11 +563,13 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
               ),
               if (_currentStep == 3) ...[
                 IconButton(
-                  onPressed: () {
+                  onPressed: _isScanProcessingGate || _isActionProcessing ? null : () {
                     _scannerController.stop();
                     setState(() {
                       _selectedEventName = "Verification System";
                       _selectedEventId = null;
+                      _selectedEventCode = null;
+                      _lastScannedCode = null;
                       _currentStep = 1;
                       _searchResults = [];
                       _hasSearched = false;
@@ -588,6 +638,21 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
             const Text("Step 1: Authorization", style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: kSecondaryBlack)),
             const SizedBox(height: 6),
             const Text("Provide the event access key code configuration setup.", style: TextStyle(fontSize: 12, color: kTextLight)),
+            if (widget.activeEvent != null && widget.activeEvent!.id > 0 &&
+                widget.activeEvent!.code.isNotEmpty) ...[
+              const SizedBox(height: 18),
+              SizedBox(width: double.infinity, child: OutlinedButton.icon(
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 20),
+                onPressed: _isActionProcessing ? null : () {
+                  final event = widget.activeEvent!;
+                  _selectScannerEvent(event.id, event.code, event.name);
+                },
+                label: Text('Use active event: ${widget.activeEvent!.name}',
+                    maxLines: 2, overflow: TextOverflow.ellipsis),
+              )),
+              const SizedBox(height: 8),
+              const Text('Or enter another event code', style: TextStyle(color:kTextLight,fontSize:12)),
+            ],
             const SizedBox(height: 24),
             TextField(
               controller: _eventCodeController,
@@ -661,14 +726,11 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
                     subtitle: Text("Code Identity: ${item['event_code'] ?? 'N/A'}", style: const TextStyle(fontSize: 11, color: kTextLight)),
                     trailing: ElevatedButton(
                       onPressed: () {
-                        setState(() {
-                          _selectedEventId = item['id'];
-                          _selectedEventName = item['event_name'] ?? "Verification Screen";
-                          _currentStep = 3;
-                        });
-                        Future.delayed(const Duration(milliseconds: 200), () {
-                          if (_tabController.index == 0) _scannerController.start();
-                        });
+                        _selectScannerEvent(
+                          int.tryParse(item['id'].toString()) ?? 0,
+                          item['event_code']?.toString() ?? '',
+                          item['event_name']?.toString() ?? 'Event',
+                        );
                       },
                       style: ElevatedButton.styleFrom(
                         backgroundColor: kSecondaryBlack,
@@ -738,6 +800,14 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
             ),
           ),
         ),
+        if (_isScanProcessingGate)
+          const LinearProgressIndicator()
+        else if (_lastScannedCode != null)
+          TextButton.icon(
+            onPressed: () => setState(() => _lastScannedCode = null),
+            icon: const Icon(Icons.refresh),
+            label: const Text('Scan same card again'),
+          ),
         Padding(
           padding: const EdgeInsets.only(bottom: 24),
           child: Row(
@@ -787,7 +857,7 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
               SizedBox(
                 height: 46,
                 child: ElevatedButton(
-                  onPressed: _isActionProcessing ? null : _queryManualCardSearch,
+                  onPressed: _isActionProcessing || _isScanProcessingGate ? null : _queryManualCardSearch,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: kSecondaryBlack,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -832,7 +902,11 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
       padding: EdgeInsets.zero,
       itemBuilder: (context, index) {
         final card = _searchResults[index];
-        final bool isVerified = card['is_verified'] == 1 || card['is_verified'] == "1";
+        final remaining = _count(card['remaining']);
+        final allowed = _count(card['allowed']);
+        final admitted = _count(card['admitted']);
+        final bool isVerified = remaining == 0 && allowed > 0;
+        final bool canAdmit = card['capacity_valid'] == true && remaining > 0;
 
         return Container(
           margin: const EdgeInsets.only(bottom: 10),
@@ -869,7 +943,7 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
                       borderRadius: BorderRadius.circular(6),
                     ),
                     child: Text(
-                      isVerified ? "VERIFIED" : "NOT VERIFIED",
+                      isVerified ? "VERIFIED" : admitted > 0 ? "PARTIAL" : "NOT VERIFIED",
                       style: TextStyle(color: isVerified ? Colors.green[800] : kPrimaryRed, fontSize: 9, fontWeight: FontWeight.w900),
                     ),
                   )
@@ -884,12 +958,15 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
                   style: const TextStyle(fontSize: 11, color: kTextLight, fontWeight: FontWeight.w500),
                 )
               ],
-              if (!isVerified) ...[
+              if (allowed > 0)
+                Text('Admitted: $admitted/$allowed · Remaining: $remaining',
+                  style: const TextStyle(fontSize: 12, color: kTextLight)),
+              if (canAdmit) ...[
                 const Divider(height: 20),
                 Align(
                   alignment: Alignment.centerRight,
                   child: ElevatedButton(
-                    onPressed: () => _verifyCardManually(card['id']),
+                    onPressed: _isScanProcessingGate || _isActionProcessing ? null : () => _verifyCardManually(_count(card['id'])),
                     style: ElevatedButton.styleFrom(
                       backgroundColor: kSuccessGreen,
                       elevation: 0,
@@ -897,7 +974,7 @@ class _ScanViewState extends State<ScanView> with SingleTickerProviderStateMixin
                       padding: const EdgeInsets.symmetric(horizontal: 16),
                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                     ),
-                    child: const Text("Verify Card", style: TextStyle(color: kSecondaryBlack, fontSize: 12, fontWeight: FontWeight.bold)),
+                    child: const Text("Admit Guests", style: TextStyle(color: kSecondaryBlack, fontSize: 12, fontWeight: FontWeight.bold)),
                   ),
                 )
               ]

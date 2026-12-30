@@ -1,0 +1,1 @@
+Incremental patch for R3 mini-app auth flow. Fix password form horizontal overflow using Wrap; preserve password login, OTP guest flow, existing mini-app landing designs and register link. No dependencies or migrations. Flutter SDK unavailable; widget tests and runtime pending.

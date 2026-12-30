@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../../core/config/release_features.dart';
 
 // --- THEME COLORS ---
 const Color kPrimaryRed = Color(0xFFE53935);
@@ -20,6 +21,15 @@ class _RechargeViewState extends State<RechargeView> {
 
   @override
   Widget build(BuildContext context) {
+    if (!ReleaseFeatures.kadijanjaRecharge) {
+      return const Scaffold(body: Center(child: Padding(padding: EdgeInsets.all(24), child: Column(
+        mainAxisSize: MainAxisSize.min, children: [
+          Icon(Icons.lock_outline, color: Colors.grey, size: 42),
+          SizedBox(height: 12), Text('Wallet · Planned', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+          SizedBox(height: 8), Text('Invitation card allocations are assigned by the Kadijanja administrator. In-app recharge is not available.', textAlign: TextAlign.center),
+        ],
+      ))));
+    }
     return Scaffold(
       backgroundColor: kBackground,
       body: SingleChildScrollView(
@@ -80,7 +90,7 @@ class _RechargeViewState extends State<RechargeView> {
           ),
           const SizedBox(height: 4),
           const Text(
-            "1,250 Points",
+            "— Points",
             style: TextStyle(
               color: kTertiaryWhite,
               fontSize: 32,
@@ -194,7 +204,7 @@ class _RechargeViewState extends State<RechargeView> {
       width: double.infinity,
       height: 56,
       child: ElevatedButton(
-        onPressed: () {},
+        onPressed: null,
         style: ElevatedButton.styleFrom(
           backgroundColor: kSecondaryBlack,
           foregroundColor: kTertiaryWhite,

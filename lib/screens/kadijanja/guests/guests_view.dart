@@ -1,3 +1,6 @@
+import 'dart:async';
+import '../data/mobile_data.dart';
+import '../../../core/components/app_notification.dart';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -90,10 +93,15 @@ class _GuestsViewState extends State<GuestsView> {
 
   final List<String> _alphabet = List.generate(26, (index) => String.fromCharCode(65 + index));
 
-  List<dynamic> _allGuests = [];
   List<dynamic> _filteredGuests = [];
   bool _isLoading = true;
-  int _totalCardCount = 0;
+  int _totalGuests=0;
+  int _page=1,_generation=0;
+  bool _pageBusy=false,_hasMore=true;
+  String? _pageError;
+  String _letter='';
+  Timer? _debounce;
+
 
   // 🔥 DEFAULT SORT SETTING: true = Newest First (Created Date)
   bool _sortByCreatedDate = true;
@@ -103,97 +111,81 @@ class _GuestsViewState extends State<GuestsView> {
   double _totalPaidAmount = 0.0;
 
   // Track rendering keys map dynamically to calculate layout items safely on matching letter requests
-  final Map<int, GlobalKey> _itemKeys = {};
+
 
   @override
   void initState() {
     super.initState();
     _fetchGuests();
     _searchController.addListener(_onSearchChanged);
+    _scrollController.addListener(_onScroll);
   }
 
   @override
   void dispose() {
+    _debounce?.cancel();
+    _scrollController.removeListener(_onScroll);
     _searchController.removeListener(_onSearchChanged);
     _searchController.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
-  // Applies sorting parameters cleanly depending on user preference configs
-  void _sortGuestDataList(List<dynamic> list) {
-    if (_sortByCreatedDate) {
-      list.sort((a, b) {
-        // Safe timestamp comparison via your api's 'created_at' response key signature
-        DateTime dateA = DateTime.tryParse(a['created_at']?.toString() ?? '') ?? DateTime.fromMillisecondsSinceEpoch(0);
-        DateTime dateB = DateTime.tryParse(b['created_at']?.toString() ?? '') ?? DateTime.fromMillisecondsSinceEpoch(0);
-        return dateB.compareTo(dateA); // Newest registered profile items first
-      });
-    } else {
-      list.sort((a, b) {
-        String nameA = (a['name'] ?? "").toString().trim().toUpperCase();
-        String nameB = (b['name'] ?? "").toString().trim().toUpperCase();
-        return nameA.compareTo(nameB);
-      });
+  void _onScroll(){
+    if(_scrollController.hasClients && _scrollController.position.extentAfter<400
+        && !_pageBusy && _hasMore && _pageError==null && !(_debounce?.isActive ?? false)){
+      _loadPage();
     }
   }
 
   Future<void> _fetchGuests() async {
+    if (!mounted) return;
+    _debounce?.cancel();
+    _generation++;
+    setState((){
+      _page=1;_filteredGuests=[];_hasMore=true;_pageBusy=false;_isLoading=true;_pageError=null;
+    });
+    await _loadPage();
+  }
+
+  Future<void> _loadPage() async {
+    if(!mounted || _pageBusy || !_hasMore)return;
+    final generation=_generation;
+    final auth=context.read<AuthProvider>();
+    final token=auth.token ?? '';
+    final currentPage=_page;
+    setState((){_pageBusy=true;_pageError=null;});
     try {
-      if (mounted) setState(() => _isLoading = true);
-
-      final auth = context.read<AuthProvider>();
-
-      final Map<String, dynamic> requestBody = {};
-      if (widget.eventId != null) {
-        requestBody['matrimony_id'] = widget.eventId.toString();
-      }
-
-      final response = await http.post(
-        Uri.parse("${Api.baseUrl}/people/list"),
-        headers: {
-          "Authorization": "Bearer ${auth.token}",
-          "Accept": "application/json",
-          "Content-Type": "application/json",
-        },
-        body: jsonEncode(requestBody),
-      );
-
-      final data = jsonDecode(response.body);
-
-      if (response.statusCode == 200 && data['event'] != null && data['event']['guest'] != null) {
-        final List dynamicGuests = data['event']['guest'];
-
-        // Apply selected baseline sort sequence (Will default to created_at descending)
-        _sortGuestDataList(dynamicGuests);
-
-        // Calculate metrics globally across the unmodified fetched list parameters
-        double temporaryPledgeSum = 0.0;
-        double temporaryPaidSum = 0.0;
-
-        for (var guest in dynamicGuests) {
-          double pledge = double.tryParse(guest["pledgeAmount"]?.toString() ?? "0") ?? 0.0;
-          double balance = double.tryParse(guest["balance"]?.toString() ?? "0") ?? 0.0;
-          temporaryPledgeSum += pledge;
-          temporaryPaidSum += (pledge - balance);
+      final result=await MobileData.request(token,'events/${widget.eventId}/guests',query:{
+        'page':'$currentPage','per_page':'50','q':_searchController.text.trim(),
+        'sort':_sortByCreatedDate?'newest':'name','letter':_letter,
+      });
+      if(!mounted || generation!=_generation || auth.token!=token)return;
+      final rows=List<dynamic>.from(result['data'] as List);
+      final seen=_filteredGuests.map((e)=>e['id'].toString()).toSet();
+      final summary=result['summary'];
+      setState((){
+        _filteredGuests.addAll(rows.where((r)=>seen.add(r['id'].toString())));
+        if(summary is Map){
+          _totalGuests=int.tryParse(summary['guests'].toString()) ?? 0;
+          _totalPledgedAmount=double.tryParse(summary['pledged'].toString()) ?? 0;
+          _totalPaidAmount=double.tryParse(summary['paid'].toString()) ?? 0;
         }
-
-        if (mounted) {
-          setState(() {
-            _allGuests = dynamicGuests;
-            _filteredGuests = dynamicGuests;
-            _totalCardCount = data['event']['card_count'] ?? dynamicGuests.length;
-            _totalPledgedAmount = temporaryPledgeSum;
-            _totalPaidAmount = temporaryPaidSum;
-            _isLoading = false;
-          });
-        }
-      } else {
-        if (mounted) setState(() => _isLoading = false);
-      }
-    } catch (e) {
-      if (mounted) setState(() => _isLoading = false);
+        _page=currentPage+1;_hasMore=result['has_more']==true;
+      });
+    }catch(e){
+      if(mounted && generation==_generation && auth.token==token)setState(()=>_pageError='Unable to load guests. Tap to retry.');
+    }finally{
+      if(mounted && generation==_generation && auth.token==token)setState((){_pageBusy=false;_isLoading=false;});
     }
+  }
+
+  Widget _pageFooter(){
+    if(_pageBusy || _isLoading)return const Padding(padding:EdgeInsets.all(24),child:Center(child:CircularProgressIndicator(strokeWidth:2)));
+    if(_pageError!=null)return TextButton(onPressed:_loadPage,child:Text(_pageError!));
+    if(_hasMore)return TextButton(onPressed:_loadPage,child:const Text('Load more'));
+    if(_filteredGuests.isEmpty)return const Padding(padding:EdgeInsets.all(24),child:Center(child:Text('No guests found')));
+    return const SizedBox(height:12);
   }
 
   // ACTION SUBMISSION SPINNER HANDLER LOADER OVERLAY
@@ -240,20 +232,20 @@ class _GuestsViewState extends State<GuestsView> {
       Navigator.pop(context); // Dismiss loading screen
 
       if (response.statusCode == 200 || data['statusCode'] == 400 || data['error'] != true) {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(data['message'] ?? "Successful Add Guest"), backgroundColor: Colors.green),
         );
         Navigator.pop(context); // Close sheet modal
         _fetchGuests();
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(data['message'] ?? "Validation failure detected."), backgroundColor: kPrimaryRed),
         );
       }
     } catch (e) {
       if (!mounted) return;
       Navigator.pop(context);
-      ScaffoldMessenger.of(context).showSnackBar(
+      AppNotification.of(context).showSnackBar(
         const SnackBar(content: Text("Network submission anomaly encountered."), backgroundColor: kPrimaryRed),
       );
     }
@@ -292,20 +284,20 @@ class _GuestsViewState extends State<GuestsView> {
       Navigator.pop(context);
 
       if (response.statusCode == 200 || data['statusCode'] == 400) {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(data['message'] ?? "Successful Update"), backgroundColor: Colors.green),
         );
         Navigator.pop(context);
         _fetchGuests();
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(data['message'] ?? "Update failure detected."), backgroundColor: kPrimaryRed),
         );
       }
     } catch (e) {
       if (!mounted) return;
       Navigator.pop(context);
-      ScaffoldMessenger.of(context).showSnackBar(
+      AppNotification.of(context).showSnackBar(
         const SnackBar(content: Text("Network update exception encountered."), backgroundColor: kPrimaryRed),
       );
     }
@@ -337,20 +329,20 @@ class _GuestsViewState extends State<GuestsView> {
       Navigator.pop(context);
 
       if (response.statusCode == 200 || data['statusCode'] == 400) {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(data['message'] ?? "Successful add Pledged"), backgroundColor: Colors.green),
         );
         Navigator.pop(context);
         _fetchGuests();
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(data['message'] ?? "Pledge addition failed."), backgroundColor: kPrimaryRed),
         );
       }
     } catch (e) {
       if (!mounted) return;
       Navigator.pop(context);
-      ScaffoldMessenger.of(context).showSnackBar(
+      AppNotification.of(context).showSnackBar(
         const SnackBar(content: Text("Network error processing your pledge details."), backgroundColor: kPrimaryRed),
       );
     }
@@ -383,20 +375,20 @@ class _GuestsViewState extends State<GuestsView> {
       Navigator.pop(context);
 
       if (response.statusCode == 200 || data['statusCode'] == 400) {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(data['message'] ?? "Successful Paid"), backgroundColor: Colors.green),
         );
         Navigator.pop(context);
         _fetchGuests();
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(data['message'] ?? "Payment processing failed."), backgroundColor: kPrimaryRed),
         );
       }
     } catch (e) {
       if (!mounted) return;
       Navigator.pop(context);
-      ScaffoldMessenger.of(context).showSnackBar(
+      AppNotification.of(context).showSnackBar(
         const SnackBar(content: Text("Network failure submitting card payment data."), backgroundColor: kPrimaryRed),
       );
     }
@@ -421,19 +413,19 @@ class _GuestsViewState extends State<GuestsView> {
       Navigator.pop(context);
 
       if (response.statusCode == 200 || data['statusCode'] == 400) {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(data['message'] ?? "Person deleted successfully"), backgroundColor: Colors.green),
         );
         _fetchGuests();
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(data['message'] ?? "Deletion failure."), backgroundColor: kPrimaryRed),
         );
       }
     } catch (e) {
       if (!mounted) return;
       Navigator.pop(context);
-      ScaffoldMessenger.of(context).showSnackBar(
+      AppNotification.of(context).showSnackBar(
         const SnackBar(content: Text("Network deletion exception encountered."), backgroundColor: kPrimaryRed),
       );
     }
@@ -479,11 +471,8 @@ class _GuestsViewState extends State<GuestsView> {
                 onTap: () {
                   Navigator.pop(context);
                   if (!_sortByCreatedDate) {
-                    setState(() {
-                      _sortByCreatedDate = true;
-                      _sortGuestDataList(_allGuests);
-                      _sortGuestDataList(_filteredGuests);
-                    });
+                    setState(() { _sortByCreatedDate=true;_letter=''; });
+                    _fetchGuests();
                   }
                 },
               ),
@@ -508,11 +497,8 @@ class _GuestsViewState extends State<GuestsView> {
                 onTap: () {
                   Navigator.pop(context);
                   if (_sortByCreatedDate) {
-                    setState(() {
-                      _sortByCreatedDate = false;
-                      _sortGuestDataList(_allGuests);
-                      _sortGuestDataList(_filteredGuests);
-                    });
+                    setState(()=>_sortByCreatedDate=false);
+                    _fetchGuests();
                   }
                 },
               ),
@@ -858,42 +844,16 @@ class _GuestsViewState extends State<GuestsView> {
     );
   }
 
-  void _onSearchChanged() {
-    final query = _searchController.text.toUpperCase();
-    setState(() {
-      if (query.isEmpty) {
-        _filteredGuests = List.from(_allGuests);
-      } else {
-        _filteredGuests = _allGuests.where((guest) {
-          final name = (guest['name'] ?? "").toString().toUpperCase();
-          final phone = (guest['phoneNo'] ?? "").toString().toUpperCase();
-          return name.contains(query) || phone.contains(query);
-        }).toList();
-      }
-    });
+  void _onSearchChanged(){
+    _debounce?.cancel();
+    _generation++;
+    setState((){_letter='';_pageBusy=false;_hasMore=false;_filteredGuests=[];_isLoading=true;});
+    _debounce=Timer(const Duration(milliseconds:350),(){if(mounted)_fetchGuests();});
   }
 
-  void _scrollToLetter(String letter) {
-    int index = _filteredGuests.indexWhere((guest) =>
-        (guest["name"] ?? "").toString().trim().toUpperCase().startsWith(letter)
-    );
-
-    if (index != -1) {
-      final targetKey = _itemKeys[index];
-      if (targetKey != null && targetKey.currentContext != null) {
-        Scrollable.ensureVisible(
-          targetKey.currentContext!,
-          duration: const Duration(milliseconds: 500),
-          curve: Curves.easeInOut,
-        );
-      } else {
-        _scrollController.animateTo(
-          index * 155.0,
-          duration: const Duration(milliseconds: 500),
-          curve: Curves.easeInOut,
-        );
-      }
-    }
+  void _scrollToLetter(String letter){
+    setState(()=>_letter=letter==_letter?'':letter);
+    _fetchGuests();
   }
 
   @override
@@ -906,9 +866,7 @@ class _GuestsViewState extends State<GuestsView> {
         elevation: 4,
         child: const Icon(Icons.person_add_alt_1_rounded, color: Colors.white),
       ),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator(color: kPrimaryRed))
-          : Stack(
+      body: Stack(
         children: [
           WidgetLifecycleObserver(
             child: Column(
@@ -916,27 +874,27 @@ class _GuestsViewState extends State<GuestsView> {
                 _buildHeader(),
                 _buildSummaryDashboard(),
                 _buildSearchBar(),
+                if(_letter.isNotEmpty) TextButton.icon(onPressed:(){setState(()=>_letter='');_fetchGuests();},
+                  icon:const Icon(Icons.close,size:16),label:Text('Names starting with $_letter')),
                 Expanded(
                   child: RefreshIndicator(
                     onRefresh: _fetchGuests,
                     color: kPrimaryRed,
-                    child: _filteredGuests.isEmpty
-                        ? const Center(child: Text("No guests found"))
-                        : ListView.builder(
+                    child: ListView.builder(
+                      physics:const AlwaysScrollableScrollPhysics(),
                       controller: _scrollController,
                       padding: EdgeInsets.fromLTRB(16, 0, _sortByCreatedDate ? 16 : 45, 100), // Dynamic side layout padding matching wheel visibility
-                      itemCount: _filteredGuests.length,
+                      itemCount: _filteredGuests.length+1,
                       itemBuilder: (context, index) {
+                        if(index==_filteredGuests.length)return _pageFooter();
                         final guest = _filteredGuests[index];
 
                         double pledge = double.tryParse(guest["pledgeAmount"]?.toString() ?? "0") ?? 0.0;
                         double balance = double.tryParse(guest["balance"]?.toString() ?? "0") ?? 0.0;
                         double paid = pledge - balance;
 
-                        final itemKey = _itemKeys.putIfAbsent(index, () => GlobalKey());
-
                         return GuestListItem(
-                          key: itemKey,
+                          key: ValueKey(guest['id']),
                           index: index + 1,
                           name: guest["name"] ?? "Unknown",
                           phone: guest["phoneNo"] ?? "No Phone",
@@ -1025,7 +983,7 @@ class _GuestsViewState extends State<GuestsView> {
             Expanded(
               child: _dashboardMetricItem(
                 label: "GUESTS",
-                value: _allGuests.length.toString(),
+                value: _totalGuests.toString(),
                 icon: Icons.people_alt_rounded,
                 iconColor: Colors.blueAccent,
               ),

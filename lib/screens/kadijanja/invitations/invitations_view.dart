@@ -1,3 +1,6 @@
+import 'dart:async';
+import '../data/mobile_data.dart';
+import '../../../core/components/app_notification.dart';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -6,6 +9,8 @@ import 'package:provider/provider.dart';
 import '../../../core/constants/api.dart';
 import '../../../providers/auth_provider.dart';
 import '../models/guest_model.dart';
+import '../models/event_send_policy.dart';
+import 'add_guest_sheet.dart';
 
 // --- DESIGN SYSTEM THEMES ---
 const Color kPrimaryRed = Color(0xFFE53935);
@@ -26,7 +31,11 @@ class InvitationsView extends StatefulWidget {
 class _InvitationsViewState extends State<InvitationsView> {
   final TextEditingController _searchController = TextEditingController();
 
-  List<GuestData> _allGuests = [];
+  final _scroll=ScrollController();
+  Timer? _debounce;
+  int _page=1,_generation=0;
+  bool _hasMore=true,_pageBusy=false;
+  String? _pageError;
   List<GuestData> _filteredGuests = [];
   String _eventName = "Invitations";
 
@@ -35,7 +44,26 @@ class _InvitationsViewState extends State<InvitationsView> {
   String _eventTime = "";
 
   int? _cardId;
-  bool _isEventOwnerAdmin = false;
+  bool _isCurrentAdmin = false;
+  String _rawEventDate = '';
+  int? _eventType;
+  String? _roleToken;
+
+  String? _sendRestriction() => EventSendPolicy.rejection(
+    rawDate: _rawEventDate,
+    isAdmin: _isCurrentAdmin && _roleToken == context.read<AuthProvider>().token,
+    eventType: _eventType,
+  );
+
+  bool _allowCardAction() {
+    if (_isLoading || _errorMessage != null) return false;
+    final reason = _sendRestriction();
+    if (reason == null) return true;
+    AppNotification.of(context).showSnackBar(
+      SnackBar(content: Text(reason), backgroundColor: kPrimaryRed),
+    );
+    return false;
+  }
 
   bool _isLoading = true;
   String? _errorMessage;
@@ -50,154 +78,125 @@ class _InvitationsViewState extends State<InvitationsView> {
     super.initState();
     _fetchInvitationsList();
     _searchController.addListener(_onSearchChanged);
+    _scroll.addListener(_onScroll);
   }
 
   @override
   void dispose() {
+    _debounce?.cancel();
+    _scroll.dispose();
     _searchController.removeListener(_onSearchChanged);
     _searchController.dispose();
     super.dispose();
   }
 
-  Future<void> _fetchInvitationsList() async {
-    try {
-      if (widget.eventId == null) {
-        setState(() {
-          _isLoading = false;
-          _errorMessage = "No active event selected.";
-        });
-        return;
-      }
-
-      final auth = context.read<AuthProvider>();
-
-      final uri = Uri.parse("${Api.baseUrl}/invitation_cards/list").replace(
-        queryParameters: {
-          "matrimony_id": widget.eventId.toString(),
-        },
-      );
-
-      final response = await http.get(
-        uri,
-        headers: {
-          "Authorization": "Bearer ${auth.token}",
-          "Accept": "application/json",
-        },
-      );
-
-      if (response.statusCode == 200 || response.statusCode == 400) {
-        final Map<String, dynamic> responseData = jsonDecode(response.body);
-
-        if (responseData['event'] != null) {
-          final eventMap = responseData['event'];
-          _eventName = eventMap['event_name'] ?? "Invitations";
-          _cardId = int.tryParse(eventMap['card_id']?.toString() ?? '');
-
-          // Extract the raw fields out of the response map payload
-          final rawDate = eventMap['event_date']?.toString() ?? eventMap['date']?.toString() ?? "";
-          final rawTime = eventMap['event_time']?.toString() ?? eventMap['time']?.toString() ?? "";
-
-          // 1. Safe Date Parsing & Formatting ("May 22, 2026")
-          if (rawDate.isNotEmpty) {
-            try {
-              DateTime parsedDate = DateTime.parse(rawDate);
-              _eventDate = DateFormat.yMMMMd().format(parsedDate);
-            } catch (e) {
-              _eventDate = rawDate; // Fallback to raw string text if unusual format
-            }
-          } else {
-            _eventDate = "";
-          }
-
-          // 2. Safe Time Parsing & Formatting into AM/PM ("2:30 PM")
-          if (rawTime.isNotEmpty) {
-            try {
-              // Standardizes layout to read sub-strings if backend appends seconds (e.g., "14:30:00" -> "14:30")
-              String cleanTimeStr = rawTime.trim();
-              if (cleanTimeStr.contains(':') && cleanTimeStr.split(':').length == 3) {
-                final parts = cleanTimeStr.split(':');
-                cleanTimeStr = "${parts[0]}:${parts[1]}";
-              }
-
-              // Parses modern 24-hour style text structures safely
-              DateTime parsedTime = DateFormat("HH:mm").parse(cleanTimeStr);
-              _eventTime = DateFormat("h:mm a").format(parsedTime); // Converts "14:30" -> "2:30 PM"
-            } catch (e) {
-              _eventTime = rawTime; // Fallback if time format is already AM/PM or non-standard
-            }
-          } else {
-            _eventTime = "";
-          }
-
-          if (eventMap['user'] != null) {
-            final dynamic adminValue = eventMap['user']['is_admin'];
-            _isEventOwnerAdmin = adminValue == true || adminValue == 1 || adminValue == '1';
-          }
-        }
-
-        if (responseData['data'] != null) {
-          final List<dynamic> dataList = responseData['data'];
-          _allGuests = dataList.map((json) => GuestData.fromJson(json)).toList();
-          _filteredGuests = List.from(_allGuests);
-
-          int assignedCount = 0;
-          int successCount = 0;
-          int waitCount = 0;
-
-          for (var guest in _allGuests) {
-            if (guest.card != null) {
-              assignedCount++;
-              final String wStatus = guest.card!.whatsappStatus?.toLowerCase() ?? '';
-
-              if (wStatus == 'read' || wStatus == 'delivered' || wStatus == 'accepted' || wStatus == 'undelivered') {
-                successCount++;
-              } else {
-                waitCount++;
-              }
-            }
-          }
-
-          _totalCards = assignedCount;
-          _deliveredCards = successCount;
-          _awaitingDeliveryCards = waitCount;
-        }
-
-        setState(() {
-          _isLoading = false;
-          _errorMessage = null;
-        });
-      } else {
-        setState(() {
-          _isLoading = false;
-          _errorMessage = "Failed to load records (${response.statusCode})";
-        });
-      }
-    } catch (e, stackTrace) {
-      debugPrint("❌ Error fetching invitations list: $e");
-      debugPrint(stackTrace.toString());
-      setState(() {
-        _isLoading = false;
-        _errorMessage = "An unexpected error occurred in connection layer.";
-      });
+  void _onScroll(){
+    if(_scroll.hasClients && _scroll.position.extentAfter<400 &&
+       !_pageBusy && _hasMore && _pageError==null && !(_debounce?.isActive ?? false)) {
+      _loadPage();
     }
   }
 
-  void _onSearchChanged() {
-    final query = _searchController.text.toLowerCase();
-    setState(() {
-      if (query.isEmpty) {
-        _filteredGuests = List.from(_allGuests);
-      } else {
-        _filteredGuests = _allGuests.where((guest) {
-          return guest.name.toLowerCase().contains(query) ||
-              guest.phoneNo.contains(query) ||
-              (guest.card?.cardNo.toLowerCase().contains(query) ?? false);
-        }).toList();
-      }
+  Future<void> _fetchInvitationsList() async {
+    if (!mounted) return;
+    _debounce?.cancel();
+    _generation++;
+    setState((){
+      _page=1;_hasMore=true;_pageBusy=false;_filteredGuests=[];
+      _isLoading=true;_errorMessage=null;_pageError=null;
+      _isCurrentAdmin=false;_roleToken=null;_rawEventDate='';_eventType=null;
     });
+    await _loadPage();
+  }
+
+  Future<void> _loadPage() async {
+    if(!mounted || _pageBusy || !_hasMore)return;
+    final generation=_generation;
+    final currentPage=_page;
+    final auth=context.read<AuthProvider>();
+    final token=auth.token ?? '';
+    setState((){_pageBusy=true;_pageError=null;_errorMessage=null;});
+    try{
+      if(widget.eventId==null)throw StateError('No active event selected.');
+      final data=await MobileData.request(token,'events/${widget.eventId}/invitations',query:{
+        'page':'$currentPage','per_page':'50','q':_searchController.text.trim(),
+      });
+      if(!mounted || auth.token!=token || generation!=_generation)return;
+      final rows=(data['data'] as List).map((e)=>GuestData.fromJson(Map<String,dynamic>.from(e))).toList();
+      final seen=_filteredGuests.map((e)=>e.id).toSet();
+      final event=data['event'] as Map;
+      final summary=data['summary'];
+      setState((){
+        _filteredGuests.addAll(rows.where((r)=>seen.add(r.id)));
+        _eventName=event['event_name']?.toString() ?? 'Invitations';
+        _cardId=int.tryParse(event['card_id'].toString());
+        _rawEventDate=event['event_date']?.toString() ?? '';
+        _eventType=int.tryParse((event['card_event_type_id'] ?? event['event_type']).toString());
+        _isCurrentAdmin=EventSendPolicy.flag(data['is_admin']);
+        _roleToken=token;
+        final date=DateTime.tryParse(_rawEventDate);
+        _eventDate=date==null?_rawEventDate:DateFormat.yMMMMd().format(date);
+        final time=event['event_time']?.toString() ?? '';
+        try{_eventTime=DateFormat('h:mm a').format(DateFormat('HH:mm').parse(time));}
+        catch(_){_eventTime=time;}
+        if(summary is Map){
+          _totalCards=int.tryParse(summary['total'].toString())??0;
+          _deliveredCards=int.tryParse(summary['sent'].toString())??0;
+          _awaitingDeliveryCards=int.tryParse(summary['waiting'].toString())??0;
+        }
+        _page=currentPage+1;_hasMore=data['has_more']==true;
+      });
+    }catch(e){
+      if(mounted && auth.token==token && generation==_generation) {
+        setState((){
+        _pageError='Unable to load cards. Tap to retry.';
+        if(currentPage==1)_errorMessage=_pageError;
+      });
+      }
+    }finally{
+      if(mounted && auth.token==token && generation==_generation)setState((){_isLoading=false;_pageBusy=false;});
+    }
+  }
+
+  void _onSearchChanged(){
+    _debounce?.cancel();
+    _generation++;
+    setState((){_filteredGuests=[];_isLoading=true;_hasMore=false;_pageBusy=false;});
+    _debounce=Timer(const Duration(milliseconds:350),(){if(mounted)_fetchInvitationsList();});
+  }
+
+  Widget _pageFooter(){
+    if(_pageBusy || _isLoading)return const Padding(padding:EdgeInsets.all(24),child:Center(child:CircularProgressIndicator(strokeWidth:2)));
+    if(_pageError!=null)return TextButton(onPressed:_loadPage,child:Text(_pageError!));
+    if(_hasMore)return TextButton(onPressed:_loadPage,child:const Text('Load more'));
+    if(_filteredGuests.isEmpty)return const Center(child:Padding(padding:EdgeInsets.all(24),child:Text('No invitations found')));
+    return const SizedBox(height:12);
+  }
+
+  Future<void> _openAddGuest() async {
+    final eventId = widget.eventId;
+    if (eventId == null || _isLoading) return;
+    final result = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      isDismissible: false,
+      enableDrag: false,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (_) => AddInvitationGuestSheet(eventId: eventId),
+    );
+    if (!mounted) return;
+    if (result != null) {
+      AppNotification.of(context).showSnackBar(
+        SnackBar(content: Text(result), backgroundColor: Colors.green),
+      );
+    }
+    // Refresh on close even if a network timeout left the result uncertain.
+    await _fetchInvitationsList();
   }
 
   void _openGenerateCardModal(GuestData guest) {
+    if (!_allowCardAction() || widget.eventId == null) return;
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -207,7 +206,7 @@ class _InvitationsViewState extends State<InvitationsView> {
           eventId: widget.eventId!,
           cardId: _cardId,
           peopleId: guest.id,
-          isAdmin: _isEventOwnerAdmin,
+          isAdmin: _isCurrentAdmin && _roleToken == this.context.read<AuthProvider>().token,
           onSuccess: () {
             _fetchInvitationsList();
           },
@@ -259,7 +258,7 @@ class _InvitationsViewState extends State<InvitationsView> {
     if (confirm != true) return;
 
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
+    AppNotification.of(context).showSnackBar(
       const SnackBar(content: Text("Processing removal request..."), duration: Duration(days: 1)),
     );
 
@@ -275,30 +274,31 @@ class _InvitationsViewState extends State<InvitationsView> {
         body: jsonEncode({"card_no": card.cardNo}),
       );
 
-      ScaffoldMessenger.of(context).clearSnackBars();
+      if (!mounted) return;
+      AppNotification.of(context).clearSnackBars();
       final resData = jsonDecode(response.body);
 
       if (response.statusCode == 200 && resData['success'] == true) {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(resData['message'] ?? "Card deleted."), backgroundColor: Colors.green),
         );
         _fetchInvitationsList();
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(resData['message'] ?? "Failed to drop card configuration parameter setup."), backgroundColor: kPrimaryRed),
         );
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).clearSnackBars();
-      ScaffoldMessenger.of(context).showSnackBar(
+      AppNotification.of(context).clearSnackBars();
+      AppNotification.of(context).showSnackBar(
         const SnackBar(content: Text("An unexpected connection error occurred."), backgroundColor: kPrimaryRed),
       );
     }
   }
 
   Future<void> _handleSendOrResendCard(GuestCard card) async {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
+    if (!mounted || !_allowCardAction()) return;
+    AppNotification.of(context).showSnackBar(
       const SnackBar(content: Text("Dispatching card transmission request..."), duration: Duration(days: 1)),
     );
 
@@ -313,22 +313,23 @@ class _InvitationsViewState extends State<InvitationsView> {
         },
       );
 
-      ScaffoldMessenger.of(context).clearSnackBars();
+      if (!mounted) return;
+      AppNotification.of(context).clearSnackBars();
       final resData = jsonDecode(response.body);
 
       if (response.statusCode == 200 && (resData['statusCode'] == 400 || resData['statusCode'] == 200)) {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(resData['message'] ?? "Card dispatched successfully!"), backgroundColor: Colors.green),
         );
         _fetchInvitationsList();
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(content: Text(resData['message'] ?? "Failed to complete message dispatch."), backgroundColor: kPrimaryRed),
         );
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).clearSnackBars();
-      ScaffoldMessenger.of(context).showSnackBar(
+      AppNotification.of(context).clearSnackBars();
+      AppNotification.of(context).showSnackBar(
         const SnackBar(content: Text("An unexpected network transmission error occurred."), backgroundColor: kPrimaryRed),
       );
     }
@@ -338,9 +339,27 @@ class _InvitationsViewState extends State<InvitationsView> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: kBackground,
+      floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
+      floatingActionButton: widget.eventId == null || _isLoading ? null :
+        FloatingActionButton.extended(
+          heroTag: 'kj_invitation_add_guest',
+          onPressed: _openAddGuest,
+          backgroundColor: kSecondaryBlack,
+          foregroundColor: Colors.white,
+          elevation: 3,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
+          icon: const Icon(Icons.person_add_alt_1_rounded, size: 19),
+          label: const Text('Add guest', style: TextStyle(fontWeight: FontWeight.w600)),
+        ),
       body: Column(
         children: [
           _buildHeader(),
+          if (!_isLoading && _errorMessage == null && _sendRestriction() != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+              child: Text(_sendRestriction()!, style: const TextStyle(
+                fontSize: 12, color: kPrimaryRed, fontWeight: FontWeight.w500)),
+            ),
           _buildSummaryDashboard(),
           _buildSearchBar(),
           Expanded(
@@ -357,41 +376,13 @@ class _InvitationsViewState extends State<InvitationsView> {
   }
 
   Widget _buildBodyContent() {
-    if (_isLoading) {
-      return const Center(
-        child: CircularProgressIndicator(color: kSecondaryBlack, strokeWidth: 2.5),
-      );
-    }
-
-    if (_errorMessage != null) {
-      return ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        children: [
-          SizedBox(height: MediaQuery.of(context).size.height * 0.25),
-          Center(
-            child: Text(_errorMessage!, style: const TextStyle(color: kPrimaryRed, fontWeight: FontWeight.w500)),
-          ),
-        ],
-      );
-    }
-
-    if (_filteredGuests.isEmpty) {
-      return ListView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        children: [
-          SizedBox(height: MediaQuery.of(context).size.height * 0.25),
-          const Center(
-            child: Text("No invitations found", style: TextStyle(color: kTextLight, fontSize: 14)),
-          ),
-        ],
-      );
-    }
-
     return ListView.builder(
+      controller:_scroll,
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      itemCount: _filteredGuests.length,
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 88),
+      itemCount: _filteredGuests.length+1,
       itemBuilder: (context, index) {
+        if(index==_filteredGuests.length)return _pageFooter();
         return InvitationListItem(
           index: index + 1,
           guest: _filteredGuests[index],
@@ -447,15 +438,7 @@ class _InvitationsViewState extends State<InvitationsView> {
                   ],
                 ),
               ),
-              const SizedBox(width: 12),
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.08),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const Icon(Icons.tune_rounded, color: kTertiaryWhite, size: 20),
-              ),
+
             ],
           ),
         ],
@@ -934,6 +917,7 @@ class _GenerateCardModalState extends State<GenerateCardModal> {
         });
       }
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _modalError = "Error loading card options.";
         _isLoadingCategories = false;
@@ -979,17 +963,18 @@ class _GenerateCardModalState extends State<GenerateCardModal> {
 
       final resData = jsonDecode(response.body);
 
-      if (response.statusCode == 200 && resData['statusCode'] != 401 && resData['statusCode'] != 400 && resData['statusCode'] != 402) {
+      if (response.statusCode == 200 && resData['statusCode'].toString() == '200') {
+        if (!mounted) return;
         widget.onSuccess();
-        if (mounted) Navigator.pop(context);
-
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           const SnackBar(
             content: Text("Invitation card generated successfully!"),
             backgroundColor: Colors.green,
           ),
         );
+        Navigator.pop(context);
       } else {
+        if (!mounted) return;
         final String remoteErrorMessage = resData['message'] ?? "Something went wrong during generation execution.";
         setState(() {
           _modalError = remoteErrorMessage;
@@ -1235,7 +1220,7 @@ class _EditCardModalState extends State<EditCardModal> {
         widget.onSuccess();
         if (mounted) Navigator.pop(context);
 
-        ScaffoldMessenger.of(context).showSnackBar(
+        AppNotification.of(context).showSnackBar(
           SnackBar(
             content: Text(resData['message'] ?? "Card updated successfully!"),
             backgroundColor: Colors.green,

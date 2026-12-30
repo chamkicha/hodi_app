@@ -1,11 +1,11 @@
-import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
-import '../../core/constants/api.dart';
+import 'data/mobile_data.dart';
+import '../../core/config/release_features.dart';
+import '../../core/components/locked_feature_badge.dart';
 import '../super_app_landing_view.dart';
 import 'events/my_events_view.dart';
 import 'models/event_model.dart';
@@ -35,33 +35,96 @@ class _KadijanjaModuleState extends State<KadijanjaModule> {
   List<EventModel> events = [];
   EventModel? selectedEvent;
   bool isLoadingEvents = true;
+  String? eventLoadError;
 
-  // ARRANGEMENT INDEX REFERENCE MAP:
-  // 0: Dash, 1: Guests, 2: Invitations, 3: Scan, 4: Reminders, 5: Recharge, 6: My Events
+  void _selectTab(int index) {
+    if (ReleaseFeatures.isKadijanjaTabAvailable(index)) {
+      setState(() => selectedIndex = index);
+    }
+  }
+
   Widget _getPage(int index) {
+    if (!ReleaseFeatures.isKadijanjaTabAvailable(index)) {
+      return const SizedBox.shrink();
+    }
+    // 1. If currently loading events data, show the central frame loader layout
+    if (isLoadingEvents && index != 3) {
+      return Center(
+        child: CircularProgressIndicator(
+          color: primaryRed,
+          strokeWidth: 3,
+        ),
+      );
+    }
+
+    if (eventLoadError != null && index != 3) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(eventLoadError!, textAlign: TextAlign.center),
+              const SizedBox(height: 12),
+              OutlinedButton(onPressed: fetchEvents, child: const Text('Retry')),
+            ],
+          ),
+        ),
+      );
+    }
+
+    // 2. Separate logic for Views that depend closely on an active matrimonyId/eventId context
+    final dependentIndexes = [0, 1, 2, 4];
+    if (dependentIndexes.contains(index) && selectedEvent == null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 32),
+          child: Text(
+            "No active event selected.",
+            textAlign: TextAlign.center,
+            style: GoogleFonts.poppins(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: Colors.grey.shade600,
+            ),
+          ),
+        ),
+      );
+    }
+
     switch (index) {
       case 0:
-        return const DashboardView();
+        return DashboardView(
+          key: ValueKey('dash_${selectedEvent?.id}'),
+          matrimonyId: selectedEvent!.id,
+        );
       case 1:
         return GuestsView(
-          key: ValueKey(selectedEvent?.id),
-          eventId: selectedEvent?.id,
+          key: ValueKey('guest_${selectedEvent?.id}'),
+          eventId: selectedEvent!.id,
         );
       case 2:
         return InvitationsView(
-          key: ValueKey(selectedEvent?.id),
-          eventId: selectedEvent?.id,
+          key: ValueKey('inv_${selectedEvent?.id}'),
+          eventId: selectedEvent!.id,
         );
       case 3:
-        return const ScanView();
+        return ScanView(activeEvent: selectedEvent,onHome: () => _selectTab(0));
       case 4:
-        return const RemindersView();
+        return RemindersView(key: ValueKey('pledge_${selectedEvent?.id}'), eventId: selectedEvent!.id, eventName: selectedEvent!.name);
       case 5:
         return const RechargeView();
       case 6:
-        return const MyEventsView();
+        return MyEventsView(
+          autoOpenCreateModal: events.isEmpty,
+          onEventCreated: fetchEvents,
+          onEventSelected: (event) {if(mounted)setState(()=>selectedEvent=event);},
+        );
       default:
-        return const DashboardView();
+        return DashboardView(
+          key: ValueKey('dash_def_${selectedEvent?.id}'),
+          matrimonyId: selectedEvent?.id ?? 0,
+        );
     }
   }
 
@@ -71,50 +134,38 @@ class _KadijanjaModuleState extends State<KadijanjaModule> {
     fetchEvents();
   }
 
+  int _eventRequest=0;
   Future<void> fetchEvents() async {
+    if(!mounted)return;
+    final seq=++_eventRequest;
+    final auth=context.read<AuthProvider>();
+    final token=auth.token ?? '';
+    final wasEmpty=events.isEmpty;
+    setState((){isLoadingEvents=wasEmpty;eventLoadError=null;});
     try {
-      final auth = context.read<AuthProvider>();
-      final response = await http.post(
-        Uri.parse(Api.eventsList),
-        headers: {
-          "Authorization": "Bearer ${auth.token}",
-          "Accept": "application/json",
-        },
-      );
-
-      final data = jsonDecode(response.body);
-      if (response.statusCode != 200 || data['data'] == null) {
-        setState(() => isLoadingEvents = false);
-        return;
-      }
-
-      final List list = data['data'];
-      final loadedEvents = list.map((e) => EventModel.fromJson(e)).toList();
-
-      EventModel? initialEvent;
-      if (auth.activeEventCode != null) {
-        initialEvent = loadedEvents.cast<EventModel?>().firstWhere(
-              (e) => e?.code == auth.activeEventCode,
-          orElse: () => loadedEvents.isNotEmpty ? loadedEvents.first : null,
-        );
-      } else {
-        initialEvent = loadedEvents.isNotEmpty ? loadedEvents.first : null;
-        if (initialEvent != null) {
-          await auth.setActiveEvent(initialEvent.code);
-        }
-      }
-
-      setState(() {
-        events = loadedEvents;
-        selectedEvent = initialEvent;
-        isLoadingEvents = false;
+      final loaded=await MobileData.events(token);
+      if(!mounted || auth.token!=token || seq!=_eventRequest)return;
+      EventModel? active;
+      for(final e in loaded){if(e.code==auth.activeEventCode){active=e;break;}}
+      active ??= loaded.isEmpty?null:loaded.first;
+      if(active!=null && active.code!=auth.activeEventCode)await auth.setActiveEvent(active.code);
+      if(!mounted || auth.token!=token || seq!=_eventRequest)return;
+      setState((){
+        events=loaded;selectedEvent=active;isLoadingEvents=false;
+        if(events.isEmpty && selectedIndex!=3) {
+          selectedIndex=6;
+        } else if(wasEmpty && selectedIndex==6 && active!=null)selectedIndex=0;
       });
-    } catch (e) {
-      if (mounted) setState(() => isLoadingEvents = false);
+    }catch(_){
+      if(mounted && auth.token==token && seq==_eventRequest) {
+        setState((){
+        isLoadingEvents=false;
+        eventLoadError='Unable to load events. Check connection and retry.';
+      });
+      }
     }
   }
 
-  // Modern Searchable Bottom Sheet Selector
   void _showEventSelector() {
     showModalBottomSheet(
       context: context,
@@ -143,7 +194,7 @@ class _KadijanjaModuleState extends State<KadijanjaModule> {
       appBar: AppBar(
         elevation: 0,
         backgroundColor: Colors.white,
-        leadingWidth: 48, // Reduced to allow more horizontal room for the title card
+        leadingWidth: 48,
         leading: IconButton(
           icon: Icon(Icons.home_rounded, color: primaryRed, size: 22),
           onPressed: () {
@@ -155,7 +206,7 @@ class _KadijanjaModuleState extends State<KadijanjaModule> {
           },
         ),
         title: isLoadingEvents
-            ? const SizedBox(height: 16, width: 16, child: CircularProgressIndicator(strokeWidth: 2))
+            ? SizedBox(height: 16, width: 16, child: CircularProgressIndicator(strokeWidth: 2, color: primaryRed))
             : GestureDetector(
           onTap: events.isEmpty ? null : _showEventSelector,
           behavior: HitTestBehavior.opaque,
@@ -177,7 +228,7 @@ class _KadijanjaModuleState extends State<KadijanjaModule> {
                     overflow: TextOverflow.ellipsis,
                     maxLines: 1,
                     style: GoogleFonts.poppins(
-                      fontSize: 12, // Compact size for clean system header rendering
+                      fontSize: 12,
                       fontWeight: FontWeight.w600,
                       color: darkText,
                     ),
@@ -241,7 +292,7 @@ class _KadijanjaModuleState extends State<KadijanjaModule> {
           _navItem(Icons.people_alt_rounded, 1, "Guests"),
           _navItem(Icons.card_membership_rounded, 2, "Cards"),
           GestureDetector(
-            onTap: () => setState(() => selectedIndex = 3),
+            onTap: () => _selectTab(3),
             child: Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
@@ -254,8 +305,10 @@ class _KadijanjaModuleState extends State<KadijanjaModule> {
               child: const Icon(Icons.qr_code_scanner_rounded, color: Colors.white, size: 24),
             ),
           ),
-          _navItem(Icons.notifications_active_rounded, 4, "Remind"),
-          _navItem(Icons.account_balance_wallet_rounded, 5, "Wallet"),
+          if (ReleaseFeatures.kadijanjaReminders || ReleaseFeatures.showPlanned)
+            _navItem(Icons.notifications_active_rounded, 4, "Remind"),
+          if (ReleaseFeatures.kadijanjaRecharge || ReleaseFeatures.showPlanned)
+            _navItem(Icons.account_balance_wallet_rounded, 5, "Wallet"),
           _navItem(Icons.event_available_rounded, 6, "Events"),
         ],
       ),
@@ -264,23 +317,27 @@ class _KadijanjaModuleState extends State<KadijanjaModule> {
 
   Widget _navItem(IconData icon, int index, String label) {
     final isActive = selectedIndex == index;
-    return GestureDetector(
-      onTap: () => setState(() => selectedIndex = index),
+    final enabled = ReleaseFeatures.isKadijanjaTabAvailable(index);
+    return Expanded(child: Semantics(
+      button: true, enabled: enabled,
+      label: enabled ? label : '$label, locked',
+      child: GestureDetector(
+      onTap: enabled ? () => _selectTab(index) : null,
       behavior: HitTestBehavior.opaque,
       child: SizedBox(
-        width: 45,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(
-              icon,
-              color: isActive ? primaryRed : Colors.grey.shade400,
-              size: 20,
-            ),
+            Stack(clipBehavior: Clip.none, children: [
+              Icon(icon, color: isActive ? primaryRed : Colors.grey.shade400, size: 20),
+              if (!enabled)
+                const Positioned(top: -5, right: -7, child: LockedFeatureBadge(size: 13)),
+            ]),
             const SizedBox(height: 4),
             Text(
               label,
-              maxLines: 1,
+              textAlign: TextAlign.center,
+              maxLines: 2,
               style: TextStyle(
                 fontSize: 8.5,
                 fontWeight: isActive ? FontWeight.bold : FontWeight.normal,
@@ -290,11 +347,10 @@ class _KadijanjaModuleState extends State<KadijanjaModule> {
           ],
         ),
       ),
-    );
+    )));
   }
 }
 
-// Dedicated Modal Widget to encapsulate search state cleanly
 class _EventSearchSelectorModal extends StatefulWidget {
   final List<EventModel> events;
   final EventModel? selectedEvent;
@@ -360,7 +416,6 @@ class _EventSearchSelectorModalState extends State<_EventSearchSelectorModal> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            // Handle Bar indicator
             const SizedBox(height: 12),
             Container(
               width: 40,
@@ -371,8 +426,6 @@ class _EventSearchSelectorModalState extends State<_EventSearchSelectorModal> {
               ),
             ),
             const SizedBox(height: 16),
-
-            // Header Title
             Text(
               'Switch Event',
               style: GoogleFonts.poppins(
@@ -382,8 +435,6 @@ class _EventSearchSelectorModalState extends State<_EventSearchSelectorModal> {
               ),
             ),
             const SizedBox(height: 12),
-
-            // Inline Search Bar
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: TextField(
@@ -418,8 +469,6 @@ class _EventSearchSelectorModalState extends State<_EventSearchSelectorModal> {
               ),
             ),
             const SizedBox(height: 12),
-
-            // List Frame
             Flexible(
               child: filteredEvents.isEmpty
                   ? Padding(
@@ -433,7 +482,7 @@ class _EventSearchSelectorModalState extends State<_EventSearchSelectorModal> {
                 shrinkWrap: true,
                 itemCount: filteredEvents.length,
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                separatorBuilder: (_, __) => const Divider(height: 1, thickness: 0.5),
+                separatorBuilder: (_, _) => const Divider(height: 1, thickness: 0.5),
                 itemBuilder: (context, index) {
                   final event = filteredEvents[index];
                   final isSelected = widget.selectedEvent?.id == event.id;
@@ -519,34 +568,7 @@ class _EventSearchSelectorModalState extends State<_EventSearchSelectorModal> {
   }
 }
 
-class EventModel {
-  final int id;
-  final String code;
-  final String name;
-  final String? date;
-  final String? eventTime;
-  final String? venue;
-
-  EventModel({
-    required this.id,
-    required this.code,
-    required this.name,
-    this.date,
-    this.eventTime,
-    this.venue,
-  });
-
-  factory EventModel.fromJson(Map<String, dynamic> json) {
-    return EventModel(
-      id: json['id'] ?? 0,
-      code: json['event_code'] ?? '',
-      name: json['event_name'] ?? '',
-      date: json['event_date'],
-      eventTime: json['event_time'],
-      venue: json['venue'],
-    );
-  }
-
+extension EventModelFormatter on EventModel {
   String get formattedDate {
     if (date == null || date!.isEmpty) return '';
     try {
@@ -566,13 +588,5 @@ class EventModel {
     } catch (_) {
       return eventTime!;
     }
-  }
-
-  String get display {
-    final timeStr = formattedTime;
-    if (timeStr.isNotEmpty) {
-      return "$code - $name ($timeStr)";
-    }
-    return "$code - $name";
   }
 }

@@ -1,9 +1,14 @@
 import 'package:flutter/material.dart';
 import '../login/login_view.dart';
+import 'package:provider/provider.dart';
+import '../../providers/auth_provider.dart';
+import '../../core/config/release_features.dart';
+import '../../core/components/locked_feature_badge.dart';
+import 'kadijanja_module.dart';
 
 // --- COLORS FROM WEB PROJECT ---
 const Color kKadijanjaRed = Color(0xFFE53935);
-const Color kKadijanjaBlack = Color(0xFF0A0A0A); // Deep black from web hero
+const Color kKadijanjaBlack = Color(0xFF0A0A0A);
 
 class KadijanjaLandingPage extends StatelessWidget {
   const KadijanjaLandingPage({super.key});
@@ -28,33 +33,62 @@ class KadijanjaLandingPage extends StatelessWidget {
             ),
           ),
 
+          // 🔥 HOME NAVIGATION ICON CONTROL
+          Positioned(
+            top: MediaQuery.of(context).padding.top + 10,
+            left: 16,
+            child: IconButton(
+              icon: const Icon(Icons.home_rounded, color: Colors.white, size: 24),
+              tooltip: "Return to Home",
+              onPressed: () => Navigator.pop(context),
+            ),
+          ),
+
           SafeArea(
-            child: Padding(
+            child: LayoutBuilder(builder: (context, constraints) => SingleChildScrollView(
               padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-              child: Column(
+              child: ConstrainedBox(constraints: BoxConstraints(minHeight: (constraints.maxHeight - 40).clamp(0.0, double.infinity).toDouble()),
+                child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   const SizedBox(height: 40),
 
-                  // Brand Logo Section
+                  // Brand Logo Section (Icon on top, Text below)
                   _buildLogo(),
 
-                  const SizedBox(height: 30),
+                  const SizedBox(height: 10),
 
                   // "Smart eCard Platform" Badge
                   _buildBadge(),
 
-                  const Spacer(),
+                  const SizedBox(height: 24),
 
-                  // Main Heading
-                  const Text(
-                    "Kadijanja — Digital Invitation Card Platform.",
+                  // Main Heading with a stylish subtitle on a new line
+                  RichText(
                     textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 28,
-                      fontWeight: FontWeight.w900,
-                      color: Colors.white,
-                      height: 1.2,
+                    text: TextSpan(
+                      children: [
+                        const TextSpan(
+                          text: "KADIJANJA\n",
+                          style: TextStyle(
+                            fontSize: 32,
+                            fontWeight: FontWeight.w900,
+                            color: Colors.white,
+                            height: 1.3,
+                          ),
+                        ),
+                        TextSpan(
+                          text: "— Digital Invitation Card Platform.",
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w300, // Light and stylish weight
+                            fontStyle: FontStyle.italic,  // Elegant italic touch
+                            color: Colors.white.withOpacity(0.85), // Clean alpha opacity
+                            height: 1.5,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
 
@@ -71,7 +105,7 @@ class KadijanjaLandingPage extends StatelessWidget {
                     ),
                   ),
 
-                  const Spacer(),
+                  const SizedBox(height: 24),
 
                   // ACTION BUTTONS
                   _buildActionButtons(context),
@@ -79,7 +113,7 @@ class KadijanjaLandingPage extends StatelessWidget {
                   const SizedBox(height: 20),
                 ],
               ),
-            ),
+            ))),
           ),
         ],
       ),
@@ -87,26 +121,40 @@ class KadijanjaLandingPage extends StatelessWidget {
   }
 
   Widget _buildLogo() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        // Representing the icon from the web screenshots
+        // White Icon Container Box
         Container(
+          width: 54,
+          height: 54,
           padding: const EdgeInsets.all(8),
           decoration: BoxDecoration(
             color: Colors.white,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(12),
           ),
-          child: const Icon(Icons.qr_code_2_rounded, color: kKadijanjaBlack, size: 24),
+          child: Image.asset(
+            'assets/icon/kadijanja_icon.png',
+            fit: BoxFit.contain,
+            errorBuilder: (context, error, stackTrace) {
+              return const Icon(
+                Icons.qr_code_2_rounded,
+                color: kKadijanjaBlack,
+                size: 32,
+              );
+            },
+          ),
         ),
-        const SizedBox(width: 12),
+        const SizedBox(height: 12),
+        // Branding Text Rendered Right Below Icon
         const Text(
-          "Kadijanja",
+          "KADIJANJA",
           style: TextStyle(
             color: Colors.white,
             fontSize: 22,
             fontWeight: FontWeight.bold,
-            letterSpacing: -0.5,
+            letterSpacing: 0.5,
           ),
         ),
       ],
@@ -123,22 +171,52 @@ class KadijanjaLandingPage extends StatelessWidget {
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
-        children: const [
-          Icon(Icons.auto_awesome, color: Colors.white, size: 14),
-          SizedBox(width: 8),
+        children: [
+          const Icon(Icons.auto_awesome, color: Colors.white, size: 14),
+          const SizedBox(width: 8),
           Text(
             "Smart eCard Platform",
-            style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w500),
+            style: TextStyle(
+              color: Colors.white.withOpacity(0.9),
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+            ),
           ),
         ],
       ),
     );
   }
 
+  Future<void> _openLogin(BuildContext context) async {
+    final auth = context.read<AuthProvider>();
+    if (!auth.isAuthenticated) {
+      await Navigator.of(context).push<bool>(MaterialPageRoute<bool>(
+        builder: (_) => const LoginView(),
+      ));
+    }
+    if (!context.mounted || !auth.isAuthenticated) return;
+    await Navigator.of(context).pushReplacement<void, void>(MaterialPageRoute<void>(
+      builder: (_) => const KadijanjaModule(),
+    ));
+  }
+
+  Future<void> _openGuest(BuildContext context) async {
+    final auth = context.read<AuthProvider>();
+    if (!auth.isAuthenticated) {
+      await Navigator.of(context).push<bool>(MaterialPageRoute<bool>(
+        builder: (_) => const GuestOtpLoginView(),
+      ));
+    }
+    if (!context.mounted || !auth.isAuthenticated) return;
+    await Navigator.of(context).pushReplacement<void, void>(MaterialPageRoute<void>(
+      builder: (_) => const KadijanjaModule(),
+    ));
+  }
+
   Widget _buildActionButtons(BuildContext context) {
     return Column(
       children: [
-        // REGISTER BUTTON (Primary Red)
+        // LOGIN BUTTON
         ElevatedButton(
           style: ElevatedButton.styleFrom(
             backgroundColor: kKadijanjaRed,
@@ -147,18 +225,17 @@ class KadijanjaLandingPage extends StatelessWidget {
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
             elevation: 0,
           ),
-          onPressed: () {
-            // TODO: Navigate to Register View
-          },
-          child: const Text(
-            "Register Now",
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          key: const Key('kadijanja-entry-login'),
+          onPressed: () => _openLogin(context),
+          child: Text(
+            'Login',
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
           ),
         ),
 
         const SizedBox(height: 12),
 
-        // LOGIN BUTTON (Outline/Transparent Style)
+        // GUEST BUTTON
         OutlinedButton(
           style: OutlinedButton.styleFrom(
             foregroundColor: Colors.white,
@@ -166,29 +243,25 @@ class KadijanjaLandingPage extends StatelessWidget {
             side: const BorderSide(color: Colors.white24),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           ),
-          onPressed: () {
-            // PRESERVED LOGIN LOGIC
-            Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const LoginView()),
-            );
-          },
+          key: const Key('kadijanja-entry-guest'),
+          onPressed: () => _openGuest(context),
           child: const Text(
-            "Login to Account",
+            'Continue as guest',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
           ),
         ),
 
-        const SizedBox(height: 20),
-
-        // Secondary Links mimicking web footer/header
-        TextButton(
-          onPressed: () {},
-          child: Text(
-            "How it works?",
-            style: TextStyle(color: Colors.white.withOpacity(0.5), fontSize: 13),
+        if (ReleaseFeatures.kadijanjaHowItWorks || ReleaseFeatures.showPlanned) ...[
+          const SizedBox(height: 20),
+          TextButton(
+            onPressed: null,
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Text('How it works?', style: TextStyle(color: Colors.white.withOpacity(0.5), fontSize: 13)),
+              const SizedBox(width: 6),
+              const LockedFeatureBadge(size: 15),
+            ]),
           ),
-        ),
+        ],
       ],
     );
   }

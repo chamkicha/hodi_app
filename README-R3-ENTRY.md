@@ -1,0 +1,1 @@
+Apply after Workflow 02 R3. No schema changes. Login and Register both use central OTP account resolution. Guest is unauthenticated. Existing sessions skip the Flutter welcome screen. Full runtime tests required locally.

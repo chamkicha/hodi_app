@@ -1,20 +1,30 @@
-import 'dart:convert';
+import '../../../core/components/app_notification.dart';
 import 'package:flutter/material.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:provider/provider.dart';
-import 'package:http/http.dart' as http;
 
-import '../../../core/constants/api.dart';
+import '../data/mobile_data.dart';
+import 'event_edit_sheet.dart';
 import '../../../providers/auth_provider.dart';
 import '../models/event_model.dart';
+import 'create_event_sheet.dart';
 
-// THEME
-const Color kPrimaryRed = Color(0xFFE53935);
+const Color kPrimaryRed = Color(0xFFC62828);
 const Color kSecondaryBlack = Color(0xFF1A1C1E);
 const Color kBackground = Color(0xFFF8F9FA);
 const Color kWhite = Colors.white;
 
 class MyEventsView extends StatefulWidget {
-  const MyEventsView({super.key});
+  final bool autoOpenCreateModal;
+  final VoidCallback? onEventCreated;
+  final ValueChanged<EventModel>? onEventSelected;
+
+  const MyEventsView({
+    super.key,
+    this.autoOpenCreateModal = false,
+    this.onEventCreated,
+    this.onEventSelected,
+  });
 
   @override
   State<MyEventsView> createState() => _MyEventsViewState();
@@ -22,63 +32,143 @@ class MyEventsView extends StatefulWidget {
 
 class _MyEventsViewState extends State<MyEventsView> {
   List<EventModel> events = [];
-  EventModel? selectedEvent;
   bool isLoading = true;
+  bool _hasAutoOpened = false;
+  final _search = TextEditingController();
+  String? _loadError;
+  bool _actionBusy = false;
+  int _requestId=0;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  String get _term => _search.text.trim().toLowerCase();
+  List<EventModel> get _filtered => events.where((e) =>
+    e.matches(_term)).toList();
+
+
+  List<dynamic> eventTypes = [];
+  List<dynamic> regions = [];
+  bool isLoadingMetadata = true;
 
   @override
   void initState() {
     super.initState();
     fetchEvents();
+    fetchMetadata();
+    _checkAndShowModal();
   }
 
-  // 🔥 FETCH EVENTS (NOW INSIDE THIS SCREEN)
-  Future<void> fetchEvents() async {
+  @override
+  void didUpdateWidget(covariant MyEventsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _checkAndShowModal();
+  }
+
+  void _checkAndShowModal() {
+    if (widget.autoOpenCreateModal && !_hasAutoOpened && !isLoadingMetadata) {
+      _hasAutoOpened = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _showCreateEventModal();
+      });
+    }
+  }
+
+  Future<void> fetchMetadata() async {
     try {
-      final auth = context.read<AuthProvider>();
+      final auth=context.read<AuthProvider>();
+      final token=auth.token ?? '';
+      final metadata=await MobileData.metadata(token);
+      if(!mounted || auth.token!=token) return;
+      setState(() {
+        eventTypes=metadata[0].where((type)=>[1,2,3].contains(int.tryParse(type['id'].toString()))).toList();
+        regions=metadata[1];
+        isLoadingMetadata=false;
+      });
+      if(eventTypes.isNotEmpty && regions.isNotEmpty) _checkAndShowModal();
+    } catch (_) {
+      if(mounted) setState(()=>isLoadingMetadata=false);
+    }
+  }
 
-      final response = await http.post(
-        Uri.parse(Api.eventsList),
-        headers: {
-          "Authorization": "Bearer ${auth.token}",
-          "Accept": "application/json",
-        },
-      );
-
-      final data = jsonDecode(response.body);
-
-      if (response.statusCode != 200 || data['data'] == null) {
-        setState(() => isLoading = false);
-        return;
+  Future<void> fetchEvents({bool force=false}) async {
+    final id=++_requestId;
+    final auth=context.read<AuthProvider>();
+    final token=auth.token ?? '';
+    setState(() { isLoading=events.isEmpty; _loadError=null; });
+    try {
+      final loaded=await MobileData.events(token,force:force);
+      if(!mounted || id!=_requestId || auth.token!=token) return;
+      setState(() { events=loaded; isLoading=false; });
+    } catch (_) {
+      if(mounted && id==_requestId && auth.token==token) {
+        setState(() {
+        isLoading=false; _loadError='Unable to load events. Pull to refresh.';
+      });
       }
+    }
+  }
 
-      final List list = data['data'];
-      final loadedEvents =
-      list.map((e) => EventModel.fromJson(e)).toList();
+  Future<void> _refreshEvents() async {
+    await fetchEvents(force:true);
+    if(mounted) widget.onEventCreated?.call();
+  }
 
-      // 🔥 ACTIVE EVENT LOGIC
-      EventModel? initialEvent;
-
-      if (auth.activeEventCode != null) {
-        initialEvent = loadedEvents.firstWhere(
-              (e) => e.code == auth.activeEventCode,
-          orElse: () => loadedEvents.first,
-        );
+  Future<void> _eventAction(EventModel event,String action) async {
+    if(_actionBusy) return;
+    if(action=='delete') {
+      final confirmed=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(
+        title:const Text('Delete event?'),content:Text('Delete ${event.name}? Existing server safeguards apply.'),
+        actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('Cancel')),
+          TextButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('Delete',style:TextStyle(color:kPrimaryRed)))],
+      ));
+      if(confirmed!=true || !mounted) return;
+    }
+    final auth=context.read<AuthProvider>();
+    final token=auth.token ?? '';
+    setState(()=>_actionBusy=true);
+    try {
+      if(action=='delete') {
+        await MobileData.request(token,'events/${event.id}',method:'DELETE');
+        if(!mounted || auth.token!=token) return;
+        AppNotification.show(context,message:'Event deleted.',type:AppNotificationType.success);
+        await _refreshEvents();
       } else {
-        initialEvent =
-        loadedEvents.isNotEmpty ? loadedEvents.first : null;
-
-        if (initialEvent != null) {
-          await auth.setActiveEvent(initialEvent.code);
+        final result=await MobileData.request(token,'events/${event.id}');
+        if(!mounted || auth.token!=token) return;
+        final data=Map<String,dynamic>.from(result['data']);
+        if(action=='view') {
+          await showModalBottomSheet<void>(context:context,isScrollControlled:true,builder:(_)=>SafeArea(
+            child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:Column(
+              mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.start,children:[
+                Text(event.name,style:const TextStyle(fontWeight:FontWeight.w700,fontSize:22)),
+                const SizedBox(height:16),
+                for(final entry in {'Event code':'event_code','Venue':'venue','Date':'event_date','Time':'event_time',
+                  'Map':'event_map_link','RSVP phone':'phoneNo','RSVP name':'rsvp_name','Church':'church_name',
+                  'Church date':'church_date','Church time':'church_time'}.entries)
+                  if((data[entry.value]?.toString() ?? '').isNotEmpty)
+                    ListTile(dense:true,contentPadding:EdgeInsets.zero,title:Text(entry.key),subtitle:Text(data[entry.value].toString())),
+              ])),
+          ));
+        } else if(action=='update' && data['can_manage']==true) {
+          final changed=await showModalBottomSheet<bool>(context:context,isScrollControlled:true,
+            isDismissible:false,enableDrag:false,builder:(_)=>EventEditSheet(event:data,token:token));
+          if(mounted && auth.token==token) {
+            if(changed==true) AppNotification.show(context,message:'Event updated.',type:AppNotificationType.success);
+            await _refreshEvents();
+          }
         }
       }
-
-      setState(() {
-        events = loadedEvents;
-        selectedEvent = initialEvent;
-        isLoading = false;
-      });
-    } catch (e) {
-      setState(() => isLoading = false);
+    } catch(e) {
+      if(mounted && auth.token==token) {
+        AppNotification.show(context,message:e.toString().replaceFirst('Exception: ',''),type:AppNotificationType.error);
+        if(action=='delete') await _refreshEvents();
+      }
+    } finally {
+      if(mounted) setState(()=>_actionBusy=false);
     }
   }
 
@@ -87,23 +177,31 @@ class _MyEventsViewState extends State<MyEventsView> {
     return Scaffold(
       backgroundColor: kBackground,
       body: isLoading
-          ? const Center(child: CircularProgressIndicator())
+          ? const Center(child: CircularProgressIndicator(color: kPrimaryRed))
           : Column(
         children: [
           _buildHeader(),
+          Padding(padding:const EdgeInsets.fromLTRB(16,14,16,4),child:TextField(
+            controller:_search,onChanged:(_)=>setState((){}),
+            decoration:InputDecoration(hintText:'Search name, code or venue',prefixIcon:const Icon(Icons.search_rounded),
+              suffixIcon:_term.isEmpty?null:IconButton(icon:const Icon(Icons.close_rounded),onPressed:()=>setState(_search.clear)),
+              filled:true,fillColor:Colors.white,
+              border:OutlineInputBorder(borderRadius:BorderRadius.circular(16),borderSide:BorderSide.none)),
+          )),
+          if(_loadError!=null) Padding(padding:const EdgeInsets.all(8),child:TextButton(onPressed:_refreshEvents,child:Text(_loadError!))),
           Expanded(child: _buildEventList()),
         ],
       ),
-
       floatingActionButton: FloatingActionButton(
         backgroundColor: kPrimaryRed,
-        onPressed: _showCreateEventModal,
-        child: const Icon(Icons.add),
+        onPressed: isLoadingMetadata ? null : _showCreateEventModal,
+        child: isLoadingMetadata
+            ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
+            : const Icon(Icons.add, color: Colors.white),
       ),
     );
   }
 
-  // 🔴 HEADER
   Widget _buildHeader() {
     return Container(
       width: double.infinity,
@@ -114,14 +212,14 @@ class _MyEventsViewState extends State<MyEventsView> {
       ),
       child: Column(
         children: [
-          const Text(
+          Text(
             "My Events",
-            style: TextStyle(color: Colors.white60, fontSize: 14),
+            style: GoogleFonts.poppins(color: Colors.white60, fontSize: 14),
           ),
           const SizedBox(height: 8),
           Text(
             "${events.length} Events",
-            style: const TextStyle(
+            style: GoogleFonts.poppins(
               color: kWhite,
               fontSize: 26,
               fontWeight: FontWeight.bold,
@@ -132,20 +230,27 @@ class _MyEventsViewState extends State<MyEventsView> {
     );
   }
 
-  // 📋 EVENT LIST
   Widget _buildEventList() {
-    if (events.isEmpty) {
-      return const Center(child: Text("No events found"));
+    final visible=_filtered;
+    final activeCode=context.watch<AuthProvider>().activeEventCode;
+    if (visible.isEmpty) {
+      return RefreshIndicator(onRefresh:_refreshEvents,child:ListView(
+        physics:const AlwaysScrollableScrollPhysics(),padding:const EdgeInsets.all(32),children:[
+          Text(_term.isEmpty ? 'No events found. Press + to create your first event.' : 'No matching events.',
+            textAlign:TextAlign.center,style:GoogleFonts.poppins(color:Colors.grey.shade600,fontSize:13))
+        ]));
     }
 
     return RefreshIndicator(
-      onRefresh: fetchEvents,
+      onRefresh: _refreshEvents,
+      color: kPrimaryRed,
       child: ListView.builder(
-        padding: const EdgeInsets.all(16),
-        itemCount: events.length,
+        padding: const EdgeInsets.fromLTRB(16,12,16,100),
+        physics:const AlwaysScrollableScrollPhysics(),
+        itemCount: visible.length,
         itemBuilder: (context, index) {
-          final event = events[index];
-          final isActive = selectedEvent?.code == event.code;
+          final event = visible[index];
+          final isActive = activeCode == event.code;
 
           return GestureDetector(
             onTap: () => _setActiveEvent(event),
@@ -167,54 +272,52 @@ class _MyEventsViewState extends State<MyEventsView> {
               child: Row(
                 children: [
                   CircleAvatar(
-                    backgroundColor:
-                    isActive ? Colors.white : kPrimaryRed,
-                    child: Icon(Icons.event,
-                        color:
-                        isActive ? kPrimaryRed : Colors.white),
+                    backgroundColor: isActive ? Colors.white : kPrimaryRed,
+                    child: Icon(Icons.event, color: isActive ? kPrimaryRed : Colors.white),
                   ),
                   const SizedBox(width: 14),
-
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
                           event.name,
-                          style: TextStyle(
+                          style: GoogleFonts.poppins(
                             fontWeight: FontWeight.bold,
-                            color: isActive
-                                ? Colors.white
-                                : kSecondaryBlack,
+                            color: isActive ? Colors.white : kSecondaryBlack,
                           ),
                         ),
                         const SizedBox(height: 4),
                         Text(
                           event.date ?? "",
-                          style: TextStyle(
+                          style: GoogleFonts.poppins(
                             fontSize: 12,
-                            color: isActive
-                                ? Colors.white70
-                                : Colors.grey,
+                            color: isActive ? Colors.white70 : Colors.grey,
                           ),
                         ),
                         const SizedBox(height: 2),
                         Text(
                           event.venue ?? "",
-                          style: TextStyle(
+                          style: GoogleFonts.poppins(
                             fontSize: 11,
-                            color: isActive
-                                ? Colors.white60
-                                : Colors.grey,
+                            color: isActive ? Colors.white60 : Colors.grey,
                           ),
                         ),
                       ],
                     ),
                   ),
-
-                  if (isActive)
-                    const Icon(Icons.check_circle,
-                        color: Colors.white),
+                  if (isActive) const Icon(Icons.check_circle, color: Colors.white,size:18),
+                  PopupMenuButton<String>(
+                    tooltip:'Event actions',enabled:!_actionBusy,
+                    icon:Icon(Icons.more_horiz_rounded,color:isActive?Colors.white:kSecondaryBlack),
+                    shape:RoundedRectangleBorder(borderRadius:BorderRadius.circular(16)),
+                    onSelected:(action)=>_eventAction(event,action),
+                    itemBuilder:(_)=>[
+                      const PopupMenuItem(value:'view',child:ListTile(dense:true,contentPadding:EdgeInsets.zero,leading:Icon(Icons.visibility_outlined),title:Text('View'))),
+                      PopupMenuItem(value:'update',enabled:event.canManage,child:const ListTile(dense:true,contentPadding:EdgeInsets.zero,leading:Icon(Icons.edit_outlined),title:Text('Update'))),
+                      PopupMenuItem(value:'delete',enabled:event.canManage,child:const ListTile(dense:true,contentPadding:EdgeInsets.zero,leading:Icon(Icons.delete_outline,color:kPrimaryRed),title:Text('Delete'))),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -224,70 +327,61 @@ class _MyEventsViewState extends State<MyEventsView> {
     );
   }
 
-  // 🔥 SET ACTIVE EVENT
   Future<void> _setActiveEvent(EventModel event) async {
     final auth = context.read<AuthProvider>();
-
     await auth.setActiveEvent(event.code);
-
-    setState(() {
-      selectedEvent = event;
-    });
-
-    ScaffoldMessenger.of(context).showSnackBar(
+    if(!mounted) return;
+    setState(() {});
+    widget.onEventSelected?.call(event);
+    AppNotification.of(context).showSnackBar(
       SnackBar(content: Text("Active event: ${event.name}")),
     );
   }
 
-  // ➕ CREATE EVENT (UI ONLY)
-  void _showCreateEventModal() {
-    showModalBottomSheet(
+  Future<void> _showCreateEventModal() async {
+    if (!mounted || isLoadingMetadata) return;
+    _hasAutoOpened = true;
+    if (eventTypes.isEmpty || regions.isEmpty) {
+      setState(() => isLoadingMetadata = true);
+      await fetchMetadata();
+      if (!mounted || eventTypes.isEmpty || regions.isEmpty) {
+        if (mounted) {
+          AppNotification.of(context).showSnackBar(
+          const SnackBar(content: Text('Unable to load event options. Please retry.')));
+        }
+        return;
+      }
+    }
+    final beforeIds = events.map((event) => event.id).toSet();
+    final created = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
-      builder: (_) {
-        final nameController = TextEditingController();
-        final venueController = TextEditingController();
-
-        return Padding(
-          padding: MediaQuery.of(context).viewInsets,
-          child: Container(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Text("Create Event",
-                    style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold)),
-
-                const SizedBox(height: 16),
-
-                TextField(
-                  controller: nameController,
-                  decoration:
-                  const InputDecoration(labelText: "Event Name"),
-                ),
-
-                TextField(
-                  controller: venueController,
-                  decoration:
-                  const InputDecoration(labelText: "Venue"),
-                ),
-
-                const SizedBox(height: 20),
-
-                ElevatedButton(
-                  onPressed: () {
-                    // 🔥 CONNECT CREATE API HERE NEXT
-                    Navigator.pop(context);
-                  },
-                  child: const Text("CREATE EVENT"),
-                )
-              ],
-            ),
-          ),
-        );
-      },
+      isDismissible: false,
+      enableDrag: false,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => CreateEventSheet(
+        eventTypes: eventTypes, regions: regions, firstEvent: events.isEmpty,
+      ),
     );
+    if (!mounted) return;
+    if (created != null) {
+      if (created.isNotEmpty) {
+        await context.read<AuthProvider>().setActiveEvent(created);
+        if (!mounted) return;
+      }
+      AppNotification.show(context, message: created.isEmpty
+        ? 'Event created. Refreshing your events.'
+        : 'Event created and set as active.', type: AppNotificationType.success);
+      await _refreshEvents();
+      return;
+    }
+    // Refresh even after a timeout: the server may already have committed.
+    await fetchEvents(force:true);
+    if (mounted && events.any((event) => !beforeIds.contains(event.id))) {
+      widget.onEventCreated?.call();
+    }
   }
 }

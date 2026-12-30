@@ -1,8 +1,9 @@
+
 name: hodi_app
 description: "HODI"
 publish_to: 'none'
 
-version: 1.0.0+1
+version: 1.0.1+11
 
 environment:
   sdk: ^3.11.4
@@ -20,22 +21,38 @@ dependencies:
   audioplayers: ^6.6.0
   intl: ^0.20.2
 
+  # PDF EXPORT, GRAPHICS & PRINTING
+  pdf: ^3.10.8
+  printing: ^5.11.1
+  share_plus: ^11.1.0
+  webview_flutter: ^4.13.1
+  webview_flutter_android: ^4.10.0
+  file_picker: ^10.3.0
+
+  # Compatible image version
+  image: 4.10.2
+
 dev_dependencies:
   flutter_test:
     sdk: flutter
+
   flutter_lints: ^6.0.0
 
   # APP ICON PACKAGE
   flutter_launcher_icons: ^0.13.1
 
+  flutter_native_splash: ^2.4.6
+
+flutter_native_splash:
+  color: "#ffffff"
+  image: "assets/icon/hodi_icon.png"
+
 # APP ICON CONFIGURATION
 flutter_launcher_icons:
   android: true
   ios: true
-
   image_path: "assets/icon/hodi_icon.png"
 
-  # Optional modern Android adaptive icon
   adaptive_icon_background: "#ffffff"
   adaptive_icon_foreground: "assets/icon/hodi_icon.png"
 
@@ -43,5 +60,7 @@ flutter:
   uses-material-design: true
 
   assets:
+    - assets/icon/services/
+    - assets/images/
+    - assets/images/discover/
     - assets/notification.mp3
-    - assets/icon/hodi_icon.png
